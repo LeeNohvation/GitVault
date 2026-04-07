@@ -2,11 +2,17 @@
 
 #include "json.hpp"
 
+#include <cstdlib>
+#include <fstream>
 #include <stdexcept>
 #include <utility>
 
 namespace {
   using nlohmann::json;
+}
+
+DropboxStorage::~DropboxStorage() {
+  write_metrics_if_requested();
 }
 
   void DropboxStorage::check(const httplib::Result& res, int expected, std::string_view ctx) {
@@ -59,6 +65,27 @@ namespace {
     if (!fetched) {
       throw std::runtime_error(std::string(op) + " requires init() first");
     }
+  }
+
+  void DropboxStorage::write_metrics_if_requested() const {
+    const char* metrics_path = std::getenv("GITVAULT_METRICS_FILE");
+    if (metrics_path == nullptr || metrics_path[0] == '\0') {
+      return;
+    }
+
+    std::ofstream out(metrics_path, std::ios::trunc);
+    if (!out) {
+      return;
+    }
+
+    out << "put_calls=" << metrics_.put_calls.load(std::memory_order_relaxed) << "\n";
+    out << "get_calls=" << metrics_.get_calls.load(std::memory_order_relaxed) << "\n";
+    out << "exists_calls=" << metrics_.exists_calls.load(std::memory_order_relaxed) << "\n";
+    out << "remove_calls=" << metrics_.remove_calls.load(std::memory_order_relaxed) << "\n";
+    out << "uploaded_bytes=" << metrics_.uploaded_bytes.load(std::memory_order_relaxed) << "\n";
+    out << "downloaded_bytes=" << metrics_.downloaded_bytes.load(std::memory_order_relaxed) << "\n";
+    out << "retry_429_count=" << metrics_.retry_429_count.load(std::memory_order_relaxed) << "\n";
+    out << "retry_sleep_ms=" << metrics_.retry_sleep_ms.load(std::memory_order_relaxed) << "\n";
   }
 
 // 현재 클라우드에 해당 root 폴더가 생성되어 있는 지 확인 
@@ -229,6 +256,7 @@ bool DropboxStorage::destroy(std::string access_token, std::string root_path) {
 // path에 data를 overwrite 유무에 맞추어 업로드 (150MB 제한)
 void DropboxStorage::put(std::string_view path, const ByteVec& data, bool overwrite) const {
   require_initialized("put()");
+  metrics_.put_calls.fetch_add(1, std::memory_order_relaxed);
 
   const int max_attempts = 5;
   int attempt = 0;
@@ -259,9 +287,12 @@ void DropboxStorage::put(std::string_view path, const ByteVec& data, bool overwr
             "Upload failed (network/TLS)");
     }
     else if (res->status == 200) {
+        metrics_.uploaded_bytes.fetch_add(static_cast<uint64_t>(data.size()),
+                                          std::memory_order_relaxed);
         return;
     }
     else if (res->status == 429) {
+      metrics_.retry_429_count.fetch_add(1, std::memory_order_relaxed);
       int retry;
 
       auto j = json::parse(res->body);
@@ -277,6 +308,8 @@ void DropboxStorage::put(std::string_view path, const ByteVec& data, bool overwr
           retry = 1;
       //간단한 exponential backoff
       retry = std::max(retry, attempt);
+      metrics_.retry_sleep_ms.fetch_add(static_cast<uint64_t>(retry) * 1000ull,
+                                        std::memory_order_relaxed);
       std::cerr << "\nRetry attempt " << attempt
                 << ", sleeping " << retry << "s, Too many files"
                 << std::endl;
@@ -295,6 +328,7 @@ void DropboxStorage::put(std::string_view path, const ByteVec& data, bool overwr
 // path에 있는 파일을 다운 받아옴
 ByteVec DropboxStorage::get(std::string_view path) const {
   require_initialized("get()");
+  metrics_.get_calls.fetch_add(1, std::memory_order_relaxed);
 
   thread_local httplib::SSLClient client("content.dropboxapi.com", 443);
   client.set_keep_alive(true);
@@ -306,6 +340,8 @@ ByteVec DropboxStorage::get(std::string_view path) const {
 
   auto res = client.Post("/2/files/download", headers);
   check(res, 200, "Download /2/files/download");
+  metrics_.downloaded_bytes.fetch_add(static_cast<uint64_t>(res->body.size()),
+                                      std::memory_order_relaxed);
 
   const auto* bytes = reinterpret_cast<const uint8_t*>(res->body.data());
   return ByteVec(bytes, bytes + res->body.size());
@@ -314,6 +350,7 @@ ByteVec DropboxStorage::get(std::string_view path) const {
 // path 경로의 파일이 존재하는지 확인. 있으면 true, 없으면 false
 bool DropboxStorage::exists(std::string_view path) const {
   require_initialized("exists()");
+  metrics_.exists_calls.fetch_add(1, std::memory_order_relaxed);
 
   thread_local httplib::SSLClient client("api.dropboxapi.com", 443);
   client.set_keep_alive(true);
@@ -345,6 +382,7 @@ bool DropboxStorage::exists(std::string_view path) const {
 // 네트워크/TLS 오류나 기타 HTTP 오류는 std::runtime_error를 던진다.
 bool DropboxStorage::remove(std::string_view path) const {
   require_initialized("remove()");
+  metrics_.remove_calls.fetch_add(1, std::memory_order_relaxed);
 
   thread_local httplib::SSLClient client("api.dropboxapi.com", 443);
   client.set_keep_alive(true);
