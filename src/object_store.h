@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 
 #include "API.h"
@@ -22,10 +23,11 @@ private:
   std::filesystem::path head_path() const;
 
   std::string root_;
-  API* CloudAPI;
+  std::unique_ptr<API> CloudAPI;
 
 public:
   ObjectStore();
+  explicit ObjectStore(std::unique_ptr<API> cloud_api);
   ~ObjectStore();
   void init(std::string access_token, std::string root_path);
   void fetch(std::string access_token, std::string root_path);

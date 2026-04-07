@@ -45,14 +45,17 @@ std::filesystem::path ObjectStore::head_path() const {
 }
 
 // 생성자
-ObjectStore::ObjectStore() {
-  CloudAPI = new DropboxStorage();
+ObjectStore::ObjectStore() : CloudAPI(std::make_unique<DropboxStorage>()) {
+}
+
+ObjectStore::ObjectStore(std::unique_ptr<API> cloud_api) : CloudAPI(std::move(cloud_api)) {
+  if (!CloudAPI) {
+    throw std::runtime_error("cloud API instance is required");
+  }
 }
 
 // 소멸자
-ObjectStore::~ObjectStore() {
-  delete CloudAPI;
-}
+ObjectStore::~ObjectStore() = default;
 
 void ObjectStore::fetch(std::string access_token, std::string root_path) {
   root_ = normalize_root_path(std::move(root_path));
