@@ -49,6 +49,25 @@ namespace {
       }
       out << "\n";
     }
+
+    void report_scan_progress(const ScanProgressCallback& progress,
+                              size_t processed,
+                              size_t total) {
+      if (!progress) {
+        return;
+      }
+      progress(std::min(processed, total), std::max<size_t>(total, 1));
+    }
+
+    void add_scan_issue(std::vector<ScanIssue>* issues,
+                        const std::string& path,
+                        const std::string& type,
+                        const std::string& detail) {
+      if (issues == nullptr) {
+        return;
+      }
+      issues->push_back(ScanIssue{path, type, detail});
+    }
 }
 
 VaultEngine::VaultEngine(ObjectStore& s, std::string password) : store(s), pool(3), total_uploads(0), finished_uploads(0) {
@@ -115,19 +134,74 @@ ByteVec VaultEngine::read_file_from_vault(const std::string& path) {
   return plaintext;
 }
 
-ScanStats VaultEngine::quick_scan() {
+size_t VaultEngine::cache_tree_objects() {
   auto commit_hash = read_head();
   Commit commit = load_commit_checked(commit_hash);
+  std::vector<std::array<uint8_t, 32>> visited;
+  return cache_tree_recursive(commit.root_hash, visited);
+}
+
+ScanStats VaultEngine::quick_scan() {
+  return quick_scan(std::cout);
+}
+
+ScanStats VaultEngine::quick_scan(std::ostream& out) {
+  return quick_scan(out, nullptr);
+}
+
+ScanStats VaultEngine::quick_scan(std::ostream& out, std::vector<ScanIssue>* issues) {
+  return quick_scan(out, issues, nullptr);
+}
+
+ScanStats VaultEngine::quick_scan(std::ostream& out,
+                                  std::vector<ScanIssue>* issues,
+                                  const ScanProgressCallback& progress) {
   ScanStats stats;
-  scan_tree(commit.root_hash, "./", "", false, stats, std::cout);
+  size_t total_items = 1;
+  size_t processed_items = 0;
+  report_scan_progress(progress, processed_items, total_items);
+  std::optional<Commit> commit = scan_commit(false, stats, out, issues);
+  processed_items = 1;
+  if (!commit.has_value()) {
+    report_scan_progress(progress, processed_items, total_items);
+    return stats;
+  }
+  total_items = std::max<size_t>(count_scan_items(commit->root_hash) + 1, 1);
+  report_scan_progress(progress, processed_items, total_items);
+  scan_tree(commit->root_hash, "./", "", "", false, stats, out, issues, progress, total_items, processed_items);
+  report_scan_progress(progress, total_items, total_items);
   return stats;
 }
 
 ScanStats VaultEngine::deep_scan() {
-  auto commit_hash = read_head();
-  Commit commit = load_commit_checked(commit_hash);
+  return deep_scan(std::cout);
+}
+
+ScanStats VaultEngine::deep_scan(std::ostream& out) {
+  return deep_scan(out, nullptr);
+}
+
+ScanStats VaultEngine::deep_scan(std::ostream& out, std::vector<ScanIssue>* issues) {
+  return deep_scan(out, issues, nullptr);
+}
+
+ScanStats VaultEngine::deep_scan(std::ostream& out,
+                                 std::vector<ScanIssue>* issues,
+                                 const ScanProgressCallback& progress) {
   ScanStats stats;
-  scan_tree(commit.root_hash, "./", "", true, stats, std::cout);
+  size_t total_items = 1;
+  size_t processed_items = 0;
+  report_scan_progress(progress, processed_items, total_items);
+  std::optional<Commit> commit = scan_commit(true, stats, out, issues);
+  processed_items = 1;
+  if (!commit.has_value()) {
+    report_scan_progress(progress, processed_items, total_items);
+    return stats;
+  }
+  total_items = std::max<size_t>(count_scan_items(commit->root_hash) + 1, 1);
+  report_scan_progress(progress, processed_items, total_items);
+  scan_tree(commit->root_hash, "./", "", "", true, stats, out, issues, progress, total_items, processed_items);
+  report_scan_progress(progress, total_items, total_items);
   return stats;
 }
 
@@ -476,13 +550,31 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
   Commit VaultEngine::load_commit_checked(const std::array<uint8_t, 32>& commit_hash) {
     ByteVec data = store.read_object(commit_hash);
     ByteVec plaintext = crypto->decrypt_object_checked(keys.enc_key, data, commit_hash);
-    return deserialize_commit(plaintext);
+    Commit commit = deserialize_commit(plaintext);
+    try {
+      if (!store.cached_tree_exists(commit_hash)) {
+        store.cache_tree_object(commit_hash, data);
+      }
+    } catch (const std::exception& ex) {
+      std::cerr << "warning: failed to cache commit object " << to_hex(commit_hash)
+                << ": " << ex.what() << "\n";
+    }
+    return commit;
   }
 
   Tree VaultEngine::load_tree_checked(const std::array<uint8_t, 32>& tree_hash) {
     ByteVec data = store.read_object(tree_hash);
     ByteVec plaintext = crypto->decrypt_object_checked(keys.enc_key, data, tree_hash);
-    return deserialize_tree(plaintext);
+    Tree tree = deserialize_tree(plaintext);
+    try {
+      if (!store.cached_tree_exists(tree_hash)) {
+        store.cache_tree_object(tree_hash, data);
+      }
+    } catch (const std::exception& ex) {
+      std::cerr << "warning: failed to cache tree object " << to_hex(tree_hash)
+                << ": " << ex.what() << "\n";
+    }
+    return tree;
   }
 
   std::array<uint8_t, 32> VaultEngine::store_blob(const std::filesystem::path& path) {
@@ -689,25 +781,170 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
     throw std::runtime_error("path resolution failed");
   }
 
+  std::optional<Commit> VaultEngine::scan_commit(bool deep,
+                                                 ScanStats& stats,
+                                                 std::ostream& out,
+                                                 std::vector<ScanIssue>* issues) {
+    const std::string line = "HEAD commit";
+    print_scan_pending(out, line);
+
+    bool warned = false;
+    auto warn = [&](const char* detail = nullptr) {
+      if (!warned) {
+        print_scan_result(out, line, kScanWarningIcon, detail);
+        warned = true;
+      }
+    };
+
+    std::array<uint8_t, 32> commit_hash{};
+    try {
+      commit_hash = read_head();
+    } catch (const std::exception& ex) {
+      stats.errors++;
+      warn();
+      out << "[error] " << ex.what() << "\n";
+      add_scan_issue(issues, "HEAD", "head_error", ex.what());
+      return std::nullopt;
+    }
+
+    stats.commits_checked++;
+    bool missing = false;
+    try {
+      if (!store.object_exists(commit_hash)) {
+        stats.commits_missing++;
+        missing = true;
+        warn("[missing]");
+        add_scan_issue(issues,
+                       "HEAD",
+                       "missing_commit",
+                       "commit object referenced by HEAD is missing from remote storage");
+      }
+    } catch (const std::exception& ex) {
+      stats.errors++;
+      warn();
+      out << "[error] " << ex.what() << "\n";
+      add_scan_issue(issues, "HEAD", "commit_error", ex.what());
+    }
+
+    if (deep && !missing) {
+      try {
+        ByteVec data = store.read_remote_object(commit_hash);
+        auto actual_hash = Sha256::hash(data);
+        if (!constant_time_equal(actual_hash, commit_hash)) {
+          stats.errors++;
+          warn("[hash mismatch]");
+          add_scan_issue(issues,
+                         "HEAD",
+                         "hash_mismatch",
+                         "remote commit content does not match the recorded hash");
+        } else {
+          stats.commits_hashed++;
+        }
+      } catch (const std::exception& ex) {
+        stats.errors++;
+        warn();
+        out << "[error] " << ex.what() << "\n";
+        add_scan_issue(issues, "HEAD", "commit_error", ex.what());
+      }
+    }
+
+    try {
+      Commit commit = load_commit_checked(commit_hash);
+      if (!warned) {
+        print_scan_result(out, line, kScanSuccessIcon);
+      }
+      return commit;
+    } catch (const std::exception& ex) {
+      stats.errors++;
+      warn();
+      out << "[error] " << ex.what() << "\n";
+      add_scan_issue(issues, "HEAD", "commit_error", ex.what());
+      return std::nullopt;
+    }
+  }
+
   void VaultEngine::scan_tree(const std::array<uint8_t, 32>& tree_hash,
                               const std::string& line,
                               const std::string& child_prefix,
+                              const std::string& vault_path,
                               bool deep,
                               ScanStats& stats,
-                              std::ostream& out) {
+                              std::ostream& out,
+                              std::vector<ScanIssue>* issues,
+                              const ScanProgressCallback& progress,
+                              size_t total_items,
+                              size_t& processed_items) {
+    auto advance_progress = [&]() {
+      ++processed_items;
+      report_scan_progress(progress, processed_items, total_items);
+    };
+
     print_scan_pending(out, line);
+
+    bool warned = false;
+    auto warn = [&](const char* detail = nullptr) {
+      if (!warned) {
+        print_scan_result(out, line, kScanWarningIcon, detail);
+        warned = true;
+      }
+    };
+
+    stats.trees_checked++;
+    bool missing = false;
+    try {
+      if (!store.object_exists(tree_hash)) {
+        stats.trees_missing++;
+        missing = true;
+        warn("[missing]");
+        add_scan_issue(issues,
+                       vault_path.empty() ? "/" : vault_path,
+                       "missing_tree",
+                       "tree object is missing from remote storage");
+      }
+    } catch (const std::exception& ex) {
+      stats.errors++;
+      warn();
+      out << child_prefix << "[error] " << ex.what() << "\n";
+      add_scan_issue(issues, vault_path.empty() ? "/" : vault_path, "tree_error", ex.what());
+    }
+
+    if (deep && !missing) {
+      try {
+        ByteVec data = store.read_remote_object(tree_hash);
+        auto actual_hash = Sha256::hash(data);
+        if (!constant_time_equal(actual_hash, tree_hash)) {
+          stats.errors++;
+          warn("[hash mismatch]");
+          add_scan_issue(issues,
+                         vault_path.empty() ? "/" : vault_path,
+                         "hash_mismatch",
+                         "remote tree content does not match the recorded hash");
+        } else {
+          stats.trees_hashed++;
+        }
+      } catch (const std::exception& ex) {
+        stats.errors++;
+        warn();
+        out << child_prefix << "[error] " << ex.what() << "\n";
+        add_scan_issue(issues, vault_path.empty() ? "/" : vault_path, "tree_error", ex.what());
+      }
+    }
 
     Tree tree;
     try {
       tree = load_tree_checked(tree_hash);
-      stats.trees_checked++;
-      print_scan_result(out, line, kScanSuccessIcon);
+      if (!warned) {
+        print_scan_result(out, line, kScanSuccessIcon);
+      }
     } catch (const std::exception& ex) {
       stats.errors++;
-      print_scan_result(out, line, kScanWarningIcon);
+      warn();
       out << child_prefix << "[error] " << ex.what() << "\n";
+      add_scan_issue(issues, vault_path.empty() ? "/" : vault_path, "tree_error", ex.what());
+      advance_progress();
       return;
     }
+    advance_progress();
 
     std::vector<Entry> entries = tree.entries;
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
@@ -718,10 +955,12 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
       const Entry& entry = entries[i];
       bool last = (i + 1 == entries.size());
       std::string entry_line = make_tree_scan_line(child_prefix, last, entry.name, entry.type == 1);
+      std::string entry_path = vault_path.empty() ? entry.name : vault_path + "/" + entry.name;
 
       if (entry.type == 1) {
         std::string next_prefix = child_prefix + (last ? "    " : "|   ");
-        scan_tree(entry.hash, entry_line, next_prefix, deep, stats, out);
+        scan_tree(entry.hash, entry_line, next_prefix, entry_path, deep, stats, out, issues,
+                  progress, total_items, processed_items);
         continue;
       }
 
@@ -733,15 +972,25 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
         if (!store.object_exists(entry.hash)) {
           stats.blobs_missing++;
           print_scan_result(out, entry_line, kScanWarningIcon, "[missing]");
+          add_scan_issue(issues,
+                         entry_path,
+                         "missing_blob",
+                         "encrypted blob object is missing from remote storage");
+          advance_progress();
           continue;
         }
 
         if (deep) {
-          ByteVec data = store.read_object(entry.hash);
+          ByteVec data = store.read_remote_object(entry.hash);
           auto actual_hash = Sha256::hash(data);
           if (!constant_time_equal(actual_hash, entry.hash)) {
             stats.errors++;
             print_scan_result(out, entry_line, kScanWarningIcon, "[hash mismatch]");
+            add_scan_issue(issues,
+                           entry_path,
+                           "hash_mismatch",
+                           "remote blob content does not match the recorded hash");
+            advance_progress();
             continue;
           }
           stats.blobs_hashed++;
@@ -755,13 +1004,33 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
         }
         std::string detail_prefix = child_prefix + (last ? "    " : "|   ");
         out << detail_prefix << "[error] " << ex.what() << "\n";
+        add_scan_issue(issues, entry_path, "blob_error", ex.what());
       }
+      advance_progress();
     }
   }
 
+  size_t VaultEngine::count_scan_items(const std::array<uint8_t, 32>& tree_hash) {
+    size_t count = 1;
+    Tree tree;
+    try {
+      tree = load_tree_checked(tree_hash);
+    } catch (...) {
+      return count;
+    }
+    for (const auto& entry : tree.entries) {
+      if (entry.type == 1) {
+        count += count_scan_items(entry.hash);
+      } else {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   void VaultEngine::collect_subtree_hashes(const std::array<uint8_t, 32>& tree_hash,
-                              std::vector<std::array<uint8_t, 32>>& tree_hashes,
-                              std::vector<std::array<uint8_t, 32>>& blob_hashes) {
+                                           std::vector<std::array<uint8_t, 32>>& tree_hashes,
+                                           std::vector<std::array<uint8_t, 32>>& blob_hashes) {
     tree_hashes.push_back(tree_hash);
     Tree tree = load_tree_checked(tree_hash);
     for (const auto& entry : tree.entries) {
@@ -771,6 +1040,23 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
         blob_hashes.push_back(entry.hash);
       }
     }
+  }
+
+  size_t VaultEngine::cache_tree_recursive(const std::array<uint8_t, 32>& tree_hash,
+                                           std::vector<std::array<uint8_t, 32>>& visited) {
+    if (std::find(visited.begin(), visited.end(), tree_hash) != visited.end()) {
+      return 0;
+    }
+    visited.push_back(tree_hash);
+
+    Tree tree = load_tree_checked(tree_hash);
+    size_t cached = 1;
+    for (const auto& entry : tree.entries) {
+      if (entry.type == 1) {
+        cached += cache_tree_recursive(entry.hash, visited);
+      }
+    }
+    return cached;
   }
 
   void VaultEngine::print_tree_recursive(const Tree& tree,

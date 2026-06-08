@@ -6,6 +6,7 @@
 
 #include "vault.h"
 #include "util.h"
+#include "web_server.h"
 
 namespace {
     Command parse_options(int argc, char** argv, int start) {
@@ -61,6 +62,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         Command cmd = parse_options(argc, argv, 1);
+        if (cmd.command == "web") {
+            int port = 5174;
+            if (!cmd.positional.empty()) {
+                port = std::stoi(cmd.positional[0]);
+            }
+            return run_web_server(port);
+        }
 
         Vault vault;
         vault.execute(cmd);

@@ -26,6 +26,9 @@ cmake --build build
 # Remove the saved refresh token
 ./build/gitvault logout
 
+# Start the local presentation/demo web UI
+./build/gitvault web [port]
+
 # Initialize a vault in Dropbox and optionally upload a local folder
 ./build/gitvault init <vault_name> [folder_path]
 

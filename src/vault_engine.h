@@ -5,17 +5,33 @@
 #include "crypto/CryptoImpl.h"
 #include "crypto/ICrypto.h"
 #include "thread_pool.h"
+#include <atomic>
+#include <functional>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <ostream>
 
 struct ScanStats {
+  size_t commits_checked = 0;
+  size_t commits_missing = 0;
+  size_t commits_hashed = 0;
   size_t trees_checked = 0;
+  size_t trees_missing = 0;
+  size_t trees_hashed = 0;
   size_t blobs_checked = 0;
   size_t blobs_missing = 0;
   size_t blobs_hashed = 0;
   size_t errors = 0;
 };
+
+struct ScanIssue {
+  std::string path;
+  std::string type;
+  std::string detail;
+};
+
+using ScanProgressCallback = std::function<void(size_t processed, size_t total)>;
 
 struct PathResult {
   bool is_directory = false;
@@ -50,8 +66,19 @@ public:
     Tree list_directory(const std::string& path);
     Entry resolve_entry(const std::string& path, bool require_directory);
     ByteVec read_file_from_vault(const std::string& path);
+    size_t cache_tree_objects();
     ScanStats quick_scan();
+    ScanStats quick_scan(std::ostream& out);
+    ScanStats quick_scan(std::ostream& out, std::vector<ScanIssue>* issues);
+    ScanStats quick_scan(std::ostream& out,
+                         std::vector<ScanIssue>* issues,
+                         const ScanProgressCallback& progress);
     ScanStats deep_scan();
+    ScanStats deep_scan(std::ostream& out);
+    ScanStats deep_scan(std::ostream& out, std::vector<ScanIssue>* issues);
+    ScanStats deep_scan(std::ostream& out,
+                        std::vector<ScanIssue>* issues,
+                        const ScanProgressCallback& progress);
     void print_tree(const std::string& path, std::ostream& out);
 
 private:
@@ -78,15 +105,27 @@ private:
     std::array<uint8_t, 32> store_blob(const std::filesystem::path& path);
     std::array<uint8_t, 32> store_tree(const std::filesystem::path& dir);
     PathResult resolve_path(const std::string& path);
+    std::optional<Commit> scan_commit(bool deep,
+                                      ScanStats& stats,
+                                      std::ostream& out,
+                                      std::vector<ScanIssue>* issues);
     void scan_tree(const std::array<uint8_t, 32>& tree_hash,
                    const std::string& line,
                    const std::string& child_prefix,
+                   const std::string& vault_path,
                    bool deep,
                    ScanStats& stats,
-                   std::ostream& out);
+                   std::ostream& out,
+                   std::vector<ScanIssue>* issues,
+                   const ScanProgressCallback& progress,
+                   size_t total_items,
+                   size_t& processed_items);
+    size_t count_scan_items(const std::array<uint8_t, 32>& tree_hash);
     void collect_subtree_hashes(const std::array<uint8_t, 32>& tree_hash,
                                 std::vector<std::array<uint8_t, 32>>& tree_hashes,
                                 std::vector<std::array<uint8_t, 32>>& blob_hashes);
+    size_t cache_tree_recursive(const std::array<uint8_t, 32>& tree_hash,
+                                std::vector<std::array<uint8_t, 32>>& visited);
     void print_tree_recursive(const Tree& tree, const std::string& prefix, std::ostream& out);
     std::array<uint8_t, 32> upsert_dir_to_tree(const std::array<uint8_t, 32>& tree_hash,
                                               const std::vector<std::string>& dirs,

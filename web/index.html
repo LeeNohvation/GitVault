@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>GitVault Demo</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <svg class="svg-sprite" aria-hidden="true">
+      <symbol id="icon-vault" viewBox="0 0 24 24">
+        <path d="M5 8.5V6.8C5 4.2 7.1 2 9.8 2h4.4C16.9 2 19 4.2 19 6.8v1.7"></path>
+        <rect x="3.5" y="8" width="17" height="14" rx="2"></rect>
+        <circle cx="12" cy="15" r="2.2"></circle>
+        <path d="M12 17.3v2.2"></path>
+      </symbol>
+      <symbol id="icon-login" viewBox="0 0 24 24">
+        <path d="M10 17l5-5-5-5"></path>
+        <path d="M15 12H3"></path>
+        <path d="M15 3h3.5A2.5 2.5 0 0 1 21 5.5v13a2.5 2.5 0 0 1-2.5 2.5H15"></path>
+      </symbol>
+      <symbol id="icon-logout" viewBox="0 0 24 24">
+        <path d="M14 17l5-5-5-5"></path>
+        <path d="M19 12H8"></path>
+        <path d="M10 21H5.5A2.5 2.5 0 0 1 3 18.5v-13A2.5 2.5 0 0 1 5.5 3H10"></path>
+      </symbol>
+      <symbol id="icon-plus" viewBox="0 0 24 24">
+        <path d="M12 5v14"></path>
+        <path d="M5 12h14"></path>
+      </symbol>
+      <symbol id="icon-refresh" viewBox="0 0 24 24">
+        <path d="M20 6v5h-5"></path>
+        <path d="M4 18v-5h5"></path>
+        <path d="M18.2 9A7 7 0 0 0 6.4 6.8L4 9"></path>
+        <path d="M5.8 15a7 7 0 0 0 11.8 2.2L20 15"></path>
+      </symbol>
+      <symbol id="icon-folder" viewBox="0 0 24 24">
+        <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z"></path>
+      </symbol>
+      <symbol id="icon-file" viewBox="0 0 24 24">
+        <path d="M6 2.8h8l4 4V21H6z"></path>
+        <path d="M14 2.8V7h4"></path>
+        <path d="M8.8 13h6.4"></path>
+        <path d="M8.8 16h4.5"></path>
+      </symbol>
+      <symbol id="icon-eye" viewBox="0 0 24 24">
+        <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"></path>
+        <circle cx="12" cy="12" r="2.5"></circle>
+      </symbol>
+      <symbol id="icon-scan" viewBox="0 0 24 24">
+        <circle cx="11" cy="11" r="6"></circle>
+        <path d="M16 16l4 4"></path>
+        <path d="M11 8v3l2 2"></path>
+      </symbol>
+      <symbol id="icon-shield" viewBox="0 0 24 24">
+        <path d="M12 2.8l7 3v5.3c0 4.4-2.7 8.2-7 10.1-4.3-1.9-7-5.7-7-10.1V5.8z"></path>
+        <path d="M9 12l2 2 4-4"></path>
+      </symbol>
+      <symbol id="icon-trash" viewBox="0 0 24 24">
+        <path d="M4 7h16"></path>
+        <path d="M10 11v6"></path>
+        <path d="M14 11v6"></path>
+        <path d="M6 7l1 14h10l1-14"></path>
+        <path d="M9 7V4h6v3"></path>
+      </symbol>
+      <symbol id="icon-lock" viewBox="0 0 24 24">
+        <rect x="4" y="10" width="16" height="11" rx="2"></rect>
+        <path d="M8 10V7a4 4 0 0 1 8 0v3"></path>
+      </symbol>
+      <symbol id="icon-unlock" viewBox="0 0 24 24">
+        <rect x="4" y="10" width="16" height="11" rx="2"></rect>
+        <path d="M8 10V7a4 4 0 0 1 7.3-2.3"></path>
+      </symbol>
+      <symbol id="icon-x" viewBox="0 0 24 24">
+        <path d="M6 6l12 12"></path>
+        <path d="M18 6L6 18"></path>
+      </symbol>
+      <symbol id="icon-chevron" viewBox="0 0 24 24">
+        <path d="M9 18l6-6-6-6"></path>
+      </symbol>
+    </svg>
+
+    <div id="commandProgress" class="command-progress" aria-live="polite">
+      <div class="progress-copy">
+        <span id="progressLabel">처리 중</span>
+        <span id="progressValue"></span>
+      </div>
+      <div class="progress-track">
+        <span id="progressFill" class="progress-fill"></span>
+      </div>
+    </div>
+
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">
+            <svg class="icon"><use href="#icon-vault"></use></svg>
+          </span>
+          <div>
+            <strong>GitVault</strong>
+            <span id="authStatus" class="status-pill">확인 중</span>
+          </div>
+        </div>
+        <div class="top-actions">
+          <button id="refreshButton" class="icon-button" type="button" title="새로고침" aria-label="새로고침">
+            <svg class="icon"><use href="#icon-refresh"></use></svg>
+          </button>
+          <button id="loginButton" class="command-button" type="button">
+            <svg class="icon"><use href="#icon-login"></use></svg>
+            <span>로그인</span>
+          </button>
+          <button id="logoutButton" class="command-button secondary" type="button">
+            <svg class="icon"><use href="#icon-logout"></use></svg>
+            <span>로그아웃</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <aside class="vault-panel">
+          <div class="panel-title">
+            <h2>Vault</h2>
+            <button id="createVaultButton" class="icon-button filled" type="button" title="Vault 생성" aria-label="Vault 생성">
+              <svg class="icon"><use href="#icon-plus"></use></svg>
+            </button>
+          </div>
+          <div id="vaultList" class="vault-list"></div>
+        </aside>
+
+        <section class="explorer-panel">
+          <div class="explorer-header">
+            <div class="active-heading">
+              <span id="activeVaultLabel">Vault 선택</span>
+              <h1 id="pathLabel">/</h1>
+            </div>
+            <div class="explorer-actions">
+              <button id="quickScanButton" class="command-button secondary compact" type="button">
+                <svg class="icon"><use href="#icon-scan"></use></svg>
+                <span>Quick Scan</span>
+              </button>
+              <button id="deepScanButton" class="command-button secondary compact" type="button">
+                <svg class="icon"><use href="#icon-shield"></use></svg>
+                <span>Deep Scan</span>
+              </button>
+              <button id="lockButton" class="command-button secondary compact" type="button">
+                <svg class="icon"><use href="#icon-lock"></use></svg>
+                <span>Lock</span>
+              </button>
+              <button id="destroyButton" class="command-button danger compact" type="button">
+                <svg class="icon"><use href="#icon-trash"></use></svg>
+                <span>Destroy</span>
+              </button>
+              <button id="unlockButton" class="command-button compact" type="button">
+                <svg class="icon"><use href="#icon-unlock"></use></svg>
+                <span>Unlock</span>
+              </button>
+            </div>
+          </div>
+
+          <nav id="breadcrumbs" class="breadcrumbs" aria-label="현재 경로"></nav>
+
+          <div class="table-frame">
+            <table class="file-table">
+              <thead>
+                <tr>
+                  <th>이름</th>
+                  <th>크기</th>
+                  <th>수정</th>
+                  <th>동작</th>
+                </tr>
+              </thead>
+              <tbody id="fileRows"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="resultModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="resultTitle">
+      <div class="modal-box result-box">
+        <div class="modal-header">
+          <h2 id="resultTitle">결과</h2>
+          <button class="icon-button ghost" type="button" data-close="resultModal" title="닫기" aria-label="닫기">
+            <svg class="icon"><use href="#icon-x"></use></svg>
+          </button>
+        </div>
+        <p id="resultBody" class="result-body"></p>
+        <div id="resultMeta" class="result-meta"></div>
+      </div>
+    </div>
+
+    <div id="scanWarningModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="scanWarningTitle">
+      <div class="modal-box warning-box">
+        <div class="modal-header">
+          <div>
+            <h2 id="scanWarningTitle">Scan 경고</h2>
+            <span id="scanWarningSummary" class="warning-summary"></span>
+          </div>
+          <button class="icon-button ghost" type="button" data-close="scanWarningModal" title="닫기" aria-label="닫기">
+            <svg class="icon"><use href="#icon-x"></use></svg>
+          </button>
+        </div>
+        <div id="scanWarningList" class="warning-list"></div>
+      </div>
+    </div>
+
+    <div id="createModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="createTitle">
+      <form id="createForm" class="modal-box form-box">
+        <div class="modal-header">
+          <h2 id="createTitle">Vault 생성</h2>
+          <button class="icon-button ghost" type="button" data-close="createModal" title="닫기" aria-label="닫기">
+            <svg class="icon"><use href="#icon-x"></use></svg>
+          </button>
+        </div>
+        <label class="field">
+          <span>이름</span>
+          <input id="vaultNameInput" name="vault_name" type="text" autocomplete="off" required>
+        </label>
+        <label class="field">
+          <span>비밀번호</span>
+          <input id="createPasswordInput" name="password" type="password" autocomplete="new-password" required>
+        </label>
+        <label class="field">
+          <span>초기 폴더</span>
+          <input id="folderInput" name="folder_files" type="file" webkitdirectory directory multiple>
+        </label>
+        <div class="file-summary" id="folderSummary">비어 있음</div>
+        <div class="modal-actions">
+          <button class="command-button secondary" type="button" data-close="createModal">취소</button>
+          <button id="createSubmitButton" class="command-button" type="submit">
+            <svg class="icon"><use href="#icon-plus"></use></svg>
+            <span>생성</span>
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div id="unlockModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="unlockTitle">
+      <form id="unlockForm" class="modal-box form-box">
+        <div class="modal-header">
+          <h2 id="unlockTitle">Unlock</h2>
+          <button class="icon-button ghost" type="button" data-close="unlockModal" title="닫기" aria-label="닫기">
+            <svg class="icon"><use href="#icon-x"></use></svg>
+          </button>
+        </div>
+        <input id="unlockVaultName" type="hidden">
+        <label class="field">
+          <span>Vault</span>
+          <input id="unlockVaultLabel" type="text" readonly>
+        </label>
+        <label class="field">
+          <span>비밀번호</span>
+          <input id="unlockPasswordInput" type="password" autocomplete="current-password" required>
+        </label>
+        <div class="modal-actions">
+          <button class="command-button secondary" type="button" data-close="unlockModal">취소</button>
+          <button id="unlockSubmitButton" class="command-button" type="submit">
+            <svg class="icon"><use href="#icon-unlock"></use></svg>
+            <span>Unlock</span>
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div id="destroyModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="destroyTitle">
+      <form id="destroyForm" class="modal-box form-box">
+        <div class="modal-header">
+          <h2 id="destroyTitle">Destroy</h2>
+          <button class="icon-button ghost" type="button" data-close="destroyModal" title="닫기" aria-label="닫기">
+            <svg class="icon"><use href="#icon-x"></use></svg>
+          </button>
+        </div>
+        <input id="destroyVaultName" type="hidden">
+        <label class="field">
+          <span>Vault</span>
+          <input id="destroyVaultLabel" type="text" readonly>
+        </label>
+        <label class="field">
+          <span>Vault 이름</span>
+          <input id="destroyConfirmInput" type="text" autocomplete="off" required>
+        </label>
+        <div class="danger-note">로컬 메타데이터와 Dropbox의 원격 Vault 폴더가 삭제됩니다.</div>
+        <div class="modal-actions">
+          <button class="command-button secondary" type="button" data-close="destroyModal">취소</button>
+          <button id="destroySubmitButton" class="command-button danger" type="submit">
+            <svg class="icon"><use href="#icon-trash"></use></svg>
+            <span>Destroy</span>
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div id="fileModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="fileTitle">
+      <div class="modal-box file-box">
+        <div class="modal-header">
+          <div>
+            <h2 id="fileTitle">파일</h2>
+            <span id="fileMeta" class="file-meta"></span>
+          </div>
+          <button class="icon-button ghost" type="button" data-close="fileModal" title="닫기" aria-label="닫기">
+            <svg class="icon"><use href="#icon-x"></use></svg>
+          </button>
+        </div>
+        <pre id="filePreview" class="file-preview"></pre>
+      </div>
+    </div>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>

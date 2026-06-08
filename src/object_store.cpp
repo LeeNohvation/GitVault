@@ -44,6 +44,14 @@ std::filesystem::path ObjectStore::head_path() const {
   return metadata_dir() / kHeadKey;
 }
 
+std::filesystem::path ObjectStore::tree_cache_dir() const {
+  return metadata_dir() / "tree_cache";
+}
+
+std::filesystem::path ObjectStore::tree_cache_path(const std::array<uint8_t, 32>& hash) const {
+  return tree_cache_dir() / to_hex(hash);
+}
+
 // 생성자
 ObjectStore::ObjectStore() {
   CloudAPI = new DropboxStorage();
@@ -54,19 +62,28 @@ ObjectStore::~ObjectStore() {
   delete CloudAPI;
 }
 
+void ObjectStore::use_local(std::string root_path) {
+  root_ = normalize_root_path(std::move(root_path));
+  cloud_ready_ = false;
+}
+
 void ObjectStore::fetch(std::string access_token, std::string root_path) {
   root_ = normalize_root_path(std::move(root_path));
   CloudAPI->fetch(access_token, root_);
+  cloud_ready_ = true;
 }
 
 void ObjectStore::init(std::string access_token, std::string root_path) {
   root_ = normalize_root_path(std::move(root_path));
   CloudAPI->init(access_token, root_);
+  cloud_ready_ = true;
 }
 
 bool ObjectStore::destroy(std::string access_token, std::string root_path) {
   root_ = normalize_root_path(std::move(root_path));
-  return CloudAPI->destroy(access_token, root_);
+  bool result = CloudAPI->destroy(access_token, root_);
+  cloud_ready_ = true;
+  return result;
 }
 
 const std::string& ObjectStore::root() const {
@@ -235,11 +252,60 @@ void ObjectStore::write_object_from_file(const std::array<uint8_t, 32>& hash,
 }
 
 ByteVec ObjectStore::read_object(const std::array<uint8_t, 32>& hash) const {
+  const auto cached = tree_cache_path(hash);
+  if (std::filesystem::exists(cached)) {
+    return read_file_bytes(cached);
+  }
+  if (!cloud_ready_) {
+    throw std::runtime_error("local metadata cache missing; unlock the vault again to rebuild it");
+  }
+
   std::string key = object_key(hash);
   if (!CloudAPI->exists(key)) {
     throw std::runtime_error(    "object not found: " + root_ + "/" + key);
   }
   return CloudAPI->get(key);
+}
+
+ByteVec ObjectStore::read_remote_object(const std::array<uint8_t, 32>& hash) const {
+  if (!cloud_ready_) {
+    throw std::runtime_error("remote object access requires an initialized cloud session");
+  }
+
+  std::string key = object_key(hash);
+  if (!CloudAPI->exists(key)) {
+    throw std::runtime_error("object not found: " + root_ + "/" + key);
+  }
+  return CloudAPI->get(key);
+}
+
+bool ObjectStore::cached_tree_exists(const std::array<uint8_t, 32>& hash) const {
+  return std::filesystem::exists(tree_cache_path(hash));
+}
+
+void ObjectStore::cache_tree_object(const std::array<uint8_t, 32>& hash, const ByteVec& data) const {
+  write_file_bytes(tree_cache_path(hash), data);
+}
+
+size_t ObjectStore::clear_tree_cache() const {
+  const auto dir = tree_cache_dir();
+  if (!std::filesystem::exists(dir)) {
+    return 0;
+  }
+
+  size_t files = 0;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+    if (entry.is_regular_file()) {
+      ++files;
+    }
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  if (ec) {
+    throw std::runtime_error("failed to clear tree cache: " + dir.string());
+  }
+  return files;
 }
 
 void ObjectStore::fetch_head_from_cloud() const {

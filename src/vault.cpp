@@ -300,8 +300,15 @@ void Vault::execute(Command& cmd) {
       ScanStats stats = (cmd.command == "quick-scan")
                             ? vault_engine.quick_scan()
                             : vault_engine.deep_scan();
-      std::cout << "trees=" << stats.trees_checked << " blobs=" << stats.blobs_checked
-                << " missing=" << stats.blobs_missing << " hashed=" << stats.blobs_hashed
+      std::cout << "commits=" << stats.commits_checked
+                << " trees=" << stats.trees_checked
+                << " blobs=" << stats.blobs_checked
+                << " missing_commits=" << stats.commits_missing
+                << " missing_trees=" << stats.trees_missing
+                << " missing_blobs=" << stats.blobs_missing
+                << " hashed_commits=" << stats.commits_hashed
+                << " hashed_trees=" << stats.trees_hashed
+                << " hashed_blobs=" << stats.blobs_hashed
                 << " errors=" << stats.errors << "\n";
     } else if (cmd.command == "sync") {
       if (cmd.positional.size() != 1) {
