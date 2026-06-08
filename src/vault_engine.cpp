@@ -248,6 +248,7 @@ std::array<uint8_t, 32> VaultEngine::add(const std::filesystem::path& local_path
 
   uint64_t now_sec = unix_time_seconds();
   std::array<uint8_t, 32> uploaded_object_id = store_blob(local_path);
+  wait_for_uploads();
 
   Entry file_entry;
   file_entry.type = 0;

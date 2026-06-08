@@ -586,6 +586,10 @@ button {
   background: var(--surface);
 }
 
+.mini-button.danger {
+  color: var(--danger);
+}
+
 .modal {
   position: fixed;
   inset: 0;
@@ -653,6 +657,28 @@ button {
   border-color: rgba(15, 139, 117, 0.46);
 }
 
+.check-field {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  padding: 8px 16px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.check-field input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--danger);
+}
+
+.check-field.is-hidden,
+.operation-error:empty {
+  display: none;
+}
+
 .file-summary {
   margin: 4px 16px 0;
   color: var(--muted);
@@ -666,6 +692,16 @@ button {
   border-radius: 8px;
   color: var(--danger);
   background: #fff2f1;
+  font-size: 13px;
+}
+
+.operation-error {
+  margin: 8px 16px 0;
+  padding: 9px 11px;
+  border: 1px solid rgba(184, 75, 75, 0.28);
+  border-radius: 8px;
+  color: var(--danger);
+  background: #fff8f7;
   font-size: 13px;
 }
 

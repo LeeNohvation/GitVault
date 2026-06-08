@@ -358,6 +358,53 @@ namespace {
     return prefix + "/" + path;
   }
 
+  std::string normalize_vault_relative_path(std::string path, bool allow_empty) {
+    if (path == "/") {
+      path.clear();
+    }
+    while (!path.empty() && path.front() == '/') {
+      path.erase(path.begin());
+    }
+    while (!path.empty() && path.back() == '/') {
+      path.pop_back();
+    }
+    if (path.find('\\') != std::string::npos) {
+      throw WebError(400, "invalid vault path");
+    }
+
+    std::vector<std::string> parts = split_path(path);
+    if (parts.empty()) {
+      if (allow_empty) {
+        return "";
+      }
+      throw WebError(400, "vault path is required");
+    }
+    for (const auto& part : parts) {
+      if (part == "." || part == "..") {
+        throw WebError(400, "invalid vault path");
+      }
+    }
+
+    std::string normalized;
+    for (const auto& part : parts) {
+      normalized = join_vault_path(normalized, part);
+    }
+    return normalized;
+  }
+
+  std::string parent_vault_path(const std::string& path) {
+    std::vector<std::string> parts = split_path(path);
+    if (parts.size() <= 1) {
+      return "";
+    }
+    parts.pop_back();
+    std::string parent;
+    for (const auto& part : parts) {
+      parent = join_vault_path(parent, part);
+    }
+    return parent;
+  }
+
   std::string display_path_to_storage_path(VaultEngine& engine,
                                            const std::string& vault_name,
                                            const std::string& display_path) {
@@ -388,17 +435,7 @@ namespace {
     if (!req.has_param("path")) {
       return "";
     }
-    std::string path = req.get_param_value("path");
-    if (path == "/") {
-      return "";
-    }
-    if (!path.empty() && path.front() == '/') {
-      path.erase(path.begin());
-    }
-    if (path.find('\\') != std::string::npos || path.find("..") != std::string::npos) {
-      throw WebError(400, "invalid vault path");
-    }
-    return path;
+    return normalize_vault_relative_path(req.get_param_value("path"), true);
   }
 
   struct TempDirGuard {
@@ -478,6 +515,33 @@ namespace {
       bytes += file.content.size();
     }
     return {count, bytes};
+  }
+
+  std::pair<fs::path, size_t> save_uploaded_file(const httplib::Request& req,
+                                                 const fs::path& root) {
+    if (!req.is_multipart_form_data()) {
+      throw WebError(400, "multipart form data is required");
+    }
+
+    auto files = req.form.get_files("file");
+    if (files.empty()) {
+      throw WebError(400, "file is required");
+    }
+    if (files.size() != 1) {
+      throw WebError(400, "only one file can be added at a time");
+    }
+
+    fs::path target = root / "upload";
+    std::ofstream output(target, std::ios::binary | std::ios::trunc);
+    if (!output) {
+      throw WebError(500, "failed to write uploaded file");
+    }
+    const auto& file = files.front();
+    output.write(file.content.data(), static_cast<std::streamsize>(file.content.size()));
+    if (!output) {
+      throw WebError(500, "failed to save uploaded file");
+    }
+    return {target, file.content.size()};
   }
 
   fs::path initial_plain_dir_for_vault(const fs::path& upload_root, const std::string& vault_name) {
@@ -943,6 +1007,120 @@ namespace {
     send_json(res, scan_job_to_json(scan_job_snapshot(scan_job_path_param(req))));
   }
 
+  json mutation_response(const std::string& vault_name,
+                         const std::string& current_path,
+                         const std::array<uint8_t, 32>& commit,
+                         size_t cached_trees) {
+    Tree tree = load_directory(vault_name, current_path);
+    return ok_json({
+        {"vault", vault_name},
+        {"path", current_path},
+        {"commit", to_hex(commit)},
+        {"cachedTrees", cached_trees},
+        {"entries", tree_to_entries_json(tree)},
+        {"vaults", list_local_vaults()},
+    });
+  }
+
+  std::string json_path_field(const json& body, const std::string& key, bool allow_empty = false) {
+    if (!body.contains(key) || !body.at(key).is_string()) {
+      throw WebError(400, key + " is required");
+    }
+    return normalize_vault_relative_path(body.at(key).get<std::string>(), allow_empty);
+  }
+
+  void handle_add_file(const httplib::Request& req, httplib::Response& res) {
+    std::string vault_name = vault_path_param(req);
+    std::string password = unlocked_password(vault_name);
+    if (!req.is_multipart_form_data()) {
+      throw WebError(400, "multipart form data is required");
+    }
+
+    std::string display_path = normalize_vault_relative_path(form_field(req, "path"), false);
+    std::string current_path = normalize_vault_relative_path(form_field(req, "current_path"), true);
+
+    fs::path upload_root = unique_upload_dir();
+    TempDirGuard upload_guard{upload_root};
+    auto [local_file, uploaded_bytes] = save_uploaded_file(req, upload_root);
+
+    ObjectStore store;
+    store.fetch(access_token(), vault_name);
+    VaultEngine engine(store, password);
+    std::string storage_path = display_path_to_storage_path(engine, vault_name, display_path);
+    auto commit = engine.add(local_file, storage_path);
+    size_t cached_trees = engine.cache_tree_objects();
+
+    json body = mutation_response(vault_name, current_path, commit, cached_trees);
+    body["message"] = "File added";
+    body["targetPath"] = display_path;
+    body["uploadedBytes"] = uploaded_bytes;
+    send_json(res, body);
+  }
+
+  void handle_mkdir(const httplib::Request& req, httplib::Response& res) {
+    std::string vault_name = vault_path_param(req);
+    std::string password = unlocked_password(vault_name);
+    json request = parse_json_body(req);
+    std::string display_path = json_path_field(request, "path");
+    std::string current_path = normalize_vault_relative_path(request.value<std::string>("currentPath", ""), true);
+
+    ObjectStore store;
+    store.fetch(access_token(), vault_name);
+    VaultEngine engine(store, password);
+    std::string storage_path = display_path_to_storage_path(engine, vault_name, display_path);
+    auto commit = engine.mkdir(storage_path);
+    size_t cached_trees = engine.cache_tree_objects();
+
+    json body = mutation_response(vault_name, current_path, commit, cached_trees);
+    body["message"] = "Directory created";
+    body["targetPath"] = display_path;
+    send_json(res, body);
+  }
+
+  void handle_remove_file(const httplib::Request& req, httplib::Response& res) {
+    std::string vault_name = vault_path_param(req);
+    std::string password = unlocked_password(vault_name);
+    json request = parse_json_body(req);
+    std::string display_path = json_path_field(request, "path");
+    std::string current_path =
+        normalize_vault_relative_path(request.value<std::string>("currentPath", parent_vault_path(display_path)), true);
+
+    ObjectStore store;
+    store.fetch(access_token(), vault_name);
+    VaultEngine engine(store, password);
+    std::string storage_path = display_path_to_storage_path(engine, vault_name, display_path);
+    auto commit = engine.remove(storage_path);
+    size_t cached_trees = engine.cache_tree_objects();
+
+    json body = mutation_response(vault_name, current_path, commit, cached_trees);
+    body["message"] = "File removed";
+    body["targetPath"] = display_path;
+    send_json(res, body);
+  }
+
+  void handle_rmdir(const httplib::Request& req, httplib::Response& res) {
+    std::string vault_name = vault_path_param(req);
+    std::string password = unlocked_password(vault_name);
+    json request = parse_json_body(req);
+    std::string display_path = json_path_field(request, "path");
+    std::string current_path =
+        normalize_vault_relative_path(request.value<std::string>("currentPath", parent_vault_path(display_path)), true);
+    bool recursive = request.value("recursive", false);
+
+    ObjectStore store;
+    store.fetch(access_token(), vault_name);
+    VaultEngine engine(store, password);
+    std::string storage_path = display_path_to_storage_path(engine, vault_name, display_path);
+    auto commit = engine.rmdir(storage_path, recursive);
+    size_t cached_trees = engine.cache_tree_objects();
+
+    json body = mutation_response(vault_name, current_path, commit, cached_trees);
+    body["message"] = "Directory removed";
+    body["targetPath"] = display_path;
+    body["recursive"] = recursive;
+    send_json(res, body);
+  }
+
   void handle_list_entries(const httplib::Request& req, httplib::Response& res) {
     std::string vault_name = vault_path_param(req);
     std::string path = query_path(req);
@@ -984,6 +1162,10 @@ namespace {
     server.Post("/api/vaults/:name/unlock", guarded(handle_unlock_vault));
     server.Post("/api/vaults/:name/lock", guarded(handle_lock_vault));
     server.Post("/api/vaults/:name/destroy", guarded(handle_destroy_vault));
+    server.Post("/api/vaults/:name/add", guarded(handle_add_file));
+    server.Post("/api/vaults/:name/mkdir", guarded(handle_mkdir));
+    server.Post("/api/vaults/:name/remove", guarded(handle_remove_file));
+    server.Post("/api/vaults/:name/rmdir", guarded(handle_rmdir));
     server.Post("/api/vaults/:name/quick-scan/start", guarded([](const httplib::Request& req,
                                                                  httplib::Response& res) {
       handle_start_scan_vault(req, res, false);

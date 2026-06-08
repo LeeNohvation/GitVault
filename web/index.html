@@ -28,6 +28,16 @@
         <path d="M12 5v14"></path>
         <path d="M5 12h14"></path>
       </symbol>
+      <symbol id="icon-upload" viewBox="0 0 24 24">
+        <path d="M12 16V4"></path>
+        <path d="M7 9l5-5 5 5"></path>
+        <path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"></path>
+      </symbol>
+      <symbol id="icon-folder-plus" viewBox="0 0 24 24">
+        <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z"></path>
+        <path d="M12 10.5v5"></path>
+        <path d="M9.5 13h5"></path>
+      </symbol>
       <symbol id="icon-refresh" viewBox="0 0 24 24">
         <path d="M20 6v5h-5"></path>
         <path d="M4 18v-5h5"></path>
@@ -134,6 +144,14 @@
               <h1 id="pathLabel">/</h1>
             </div>
             <div class="explorer-actions">
+              <button id="addFileButton" class="command-button secondary compact" type="button">
+                <svg class="icon"><use href="#icon-upload"></use></svg>
+                <span>파일 추가</span>
+              </button>
+              <button id="mkdirButton" class="command-button secondary compact" type="button">
+                <svg class="icon"><use href="#icon-folder-plus"></use></svg>
+                <span>폴더 생성</span>
+              </button>
               <button id="quickScanButton" class="command-button secondary compact" type="button">
                 <svg class="icon"><use href="#icon-scan"></use></svg>
                 <span>Quick Scan</span>
@@ -235,6 +253,59 @@
       </form>
     </div>
 
+    <div id="addFileModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="addFileTitle">
+      <form id="addFileForm" class="modal-box form-box">
+        <div class="modal-header">
+          <h2 id="addFileTitle">파일 추가</h2>
+          <button class="icon-button ghost" type="button" data-close="addFileModal" title="닫기" aria-label="닫기">
+            <svg class="icon"><use href="#icon-x"></use></svg>
+          </button>
+        </div>
+        <label class="field">
+          <span>파일</span>
+          <input id="addFileInput" name="file" type="file" required>
+        </label>
+        <label class="field">
+          <span>Vault 경로</span>
+          <input id="addFilePathInput" name="path" type="text" autocomplete="off" required>
+        </label>
+        <div class="file-summary" id="addFileSummary">파일 선택 필요</div>
+        <div class="modal-actions">
+          <button class="command-button secondary" type="button" data-close="addFileModal">취소</button>
+          <button id="addFileSubmitButton" class="command-button" type="submit">
+            <svg class="icon"><use href="#icon-upload"></use></svg>
+            <span>추가</span>
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div id="mkdirModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="mkdirTitle">
+      <form id="mkdirForm" class="modal-box form-box">
+        <div class="modal-header">
+          <h2 id="mkdirTitle">폴더 생성</h2>
+          <button class="icon-button ghost" type="button" data-close="mkdirModal" title="닫기" aria-label="닫기">
+            <svg class="icon"><use href="#icon-x"></use></svg>
+          </button>
+        </div>
+        <label class="field">
+          <span>현재 위치</span>
+          <input id="mkdirCurrentPath" type="text" readonly>
+        </label>
+        <label class="field">
+          <span>폴더 이름</span>
+          <input id="mkdirNameInput" type="text" autocomplete="off" required>
+        </label>
+        <div class="modal-actions">
+          <button class="command-button secondary" type="button" data-close="mkdirModal">취소</button>
+          <button id="mkdirSubmitButton" class="command-button" type="submit">
+            <svg class="icon"><use href="#icon-folder-plus"></use></svg>
+            <span>생성</span>
+          </button>
+        </div>
+      </form>
+    </div>
+
     <div id="unlockModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="unlockTitle">
       <form id="unlockForm" class="modal-box form-box">
         <div class="modal-header">
@@ -285,6 +356,36 @@
           <button id="destroySubmitButton" class="command-button danger" type="submit">
             <svg class="icon"><use href="#icon-trash"></use></svg>
             <span>Destroy</span>
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div id="deleteEntryModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="deleteEntryTitle">
+      <form id="deleteEntryForm" class="modal-box form-box">
+        <div class="modal-header">
+          <h2 id="deleteEntryTitle">삭제</h2>
+          <button class="icon-button ghost" type="button" data-close="deleteEntryModal" title="닫기" aria-label="닫기">
+            <svg class="icon"><use href="#icon-x"></use></svg>
+          </button>
+        </div>
+        <input id="deleteEntryPath" type="hidden">
+        <input id="deleteEntryType" type="hidden">
+        <label class="field">
+          <span>대상</span>
+          <input id="deleteEntryLabel" type="text" readonly>
+        </label>
+        <label id="deleteRecursiveField" class="check-field">
+          <input id="deleteRecursiveInput" type="checkbox">
+          <span>하위 항목까지 삭제</span>
+        </label>
+        <div class="danger-note">선택한 항목이 Vault에서 삭제됩니다.</div>
+        <div id="deleteEntryError" class="operation-error"></div>
+        <div class="modal-actions">
+          <button class="command-button secondary" type="button" data-close="deleteEntryModal">취소</button>
+          <button id="deleteEntrySubmitButton" class="command-button danger" type="submit">
+            <svg class="icon"><use href="#icon-trash"></use></svg>
+            <span>삭제</span>
           </button>
         </div>
       </form>

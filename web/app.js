@@ -21,6 +21,8 @@ const elements = {
   vaultList: byId('vaultList'),
   activeVaultLabel: byId('activeVaultLabel'),
   pathLabel: byId('pathLabel'),
+  addFileButton: byId('addFileButton'),
+  mkdirButton: byId('mkdirButton'),
   unlockButton: byId('unlockButton'),
   lockButton: byId('lockButton'),
   destroyButton: byId('destroyButton'),
@@ -42,6 +44,17 @@ const elements = {
   createPasswordInput: byId('createPasswordInput'),
   folderInput: byId('folderInput'),
   folderSummary: byId('folderSummary'),
+  addFileModal: byId('addFileModal'),
+  addFileForm: byId('addFileForm'),
+  addFileSubmitButton: byId('addFileSubmitButton'),
+  addFileInput: byId('addFileInput'),
+  addFilePathInput: byId('addFilePathInput'),
+  addFileSummary: byId('addFileSummary'),
+  mkdirModal: byId('mkdirModal'),
+  mkdirForm: byId('mkdirForm'),
+  mkdirSubmitButton: byId('mkdirSubmitButton'),
+  mkdirCurrentPath: byId('mkdirCurrentPath'),
+  mkdirNameInput: byId('mkdirNameInput'),
   unlockModal: byId('unlockModal'),
   unlockForm: byId('unlockForm'),
   unlockSubmitButton: byId('unlockSubmitButton'),
@@ -54,6 +67,15 @@ const elements = {
   destroyVaultName: byId('destroyVaultName'),
   destroyVaultLabel: byId('destroyVaultLabel'),
   destroyConfirmInput: byId('destroyConfirmInput'),
+  deleteEntryModal: byId('deleteEntryModal'),
+  deleteEntryForm: byId('deleteEntryForm'),
+  deleteEntrySubmitButton: byId('deleteEntrySubmitButton'),
+  deleteEntryPath: byId('deleteEntryPath'),
+  deleteEntryType: byId('deleteEntryType'),
+  deleteEntryLabel: byId('deleteEntryLabel'),
+  deleteRecursiveField: byId('deleteRecursiveField'),
+  deleteRecursiveInput: byId('deleteRecursiveInput'),
+  deleteEntryError: byId('deleteEntryError'),
   fileModal: byId('fileModal'),
   fileTitle: byId('fileTitle'),
   fileMeta: byId('fileMeta'),
@@ -133,7 +155,9 @@ const labelMap = {
   mode: '모드',
   output: '상세 로그',
   remoteDeleted: '원격 삭제',
+  recursive: '재귀 삭제',
   stats: '검사 요약',
+  targetPath: '대상 경로',
   treesChecked: 'Tree 검사',
   treesHashed: 'Tree 해시 확인',
   treesMissing: '누락 Tree',
@@ -509,11 +533,15 @@ function renderExplorer() {
   elements.activeVaultLabel.textContent = active ? active.name : 'Vault 선택';
   elements.pathLabel.textContent = active ? `/${active.name}${state.currentPath ? `/${state.currentPath}` : ''}` : '/';
   const isUnlocked = Boolean(active && active.unlocked);
+  elements.addFileButton.disabled = !isUnlocked;
+  elements.mkdirButton.disabled = !isUnlocked;
   elements.unlockButton.disabled = !active || isUnlocked;
   elements.lockButton.disabled = !isUnlocked;
   elements.destroyButton.disabled = !active;
   elements.quickScanButton.disabled = !isUnlocked;
   elements.deepScanButton.disabled = !isUnlocked;
+  elements.addFileButton.style.display = active ? 'inline-flex' : 'none';
+  elements.mkdirButton.style.display = active ? 'inline-flex' : 'none';
   elements.unlockButton.style.display = active && !isUnlocked ? 'inline-flex' : 'none';
   elements.lockButton.style.display = isUnlocked ? 'inline-flex' : 'none';
   elements.destroyButton.style.display = active ? 'inline-flex' : 'none';
@@ -595,6 +623,9 @@ function renderRows() {
             <button class="mini-button" type="button" title="${isDirectory ? '열기' : '미리보기'}" aria-label="${isDirectory ? '열기' : '미리보기'}" data-action="${isDirectory ? 'open' : 'preview'}" data-path="${escapeHtml(entryPath)}">
               ${icon(isDirectory ? 'folder' : 'eye')}
             </button>
+            <button class="mini-button danger" type="button" title="삭제" aria-label="삭제" data-action="delete" data-path="${escapeHtml(entryPath)}" data-kind="${entry.type}" data-name="${escapeHtml(entry.name)}">
+              ${icon('trash')}
+            </button>
           </span>
         </td>
       </tr>
@@ -615,8 +646,10 @@ function renderRows() {
     button.addEventListener('click', () => {
       if (button.dataset.action === 'open') {
         loadEntries(button.dataset.path);
-      } else {
+      } else if (button.dataset.action === 'preview') {
         previewFile(button.dataset.path);
+      } else if (button.dataset.action === 'delete') {
+        openDeleteEntry(button.dataset.path, button.dataset.kind, button.dataset.name);
       }
     });
   });
@@ -664,6 +697,79 @@ function openDestroy(name) {
   elements.destroyConfirmInput.placeholder = vaultName;
   openModal('destroyModal');
   elements.destroyConfirmInput.focus();
+}
+
+function currentDisplayPath() {
+  const vault = currentVault();
+  if (!vault) {
+    return '/';
+  }
+  return `/${vault.name}${state.currentPath ? `/${state.currentPath}` : ''}`;
+}
+
+function applyMutationResult(data) {
+  state.vaults = data.vaults || state.vaults;
+  state.currentPath = data.path || '';
+  state.entries = data.entries || [];
+  const localVault = state.vaults.find((item) => item.name === data.vault);
+  if (localVault) {
+    localVault.unlocked = true;
+  }
+  renderVaults();
+  renderExplorer();
+}
+
+function openAddFile() {
+  const vault = currentVault();
+  if (!vault || !vault.unlocked) {
+    if (vault) {
+      openUnlock(vault.name);
+    }
+    return;
+  }
+  elements.addFileForm.reset();
+  elements.addFilePathInput.dataset.autofill = 'true';
+  elements.addFilePathInput.value = '';
+  elements.addFileSummary.textContent = '파일 선택 필요';
+  openModal('addFileModal');
+  elements.addFileInput.focus();
+}
+
+function updateAddFileSummary() {
+  const file = elements.addFileInput.files && elements.addFileInput.files[0];
+  if (!file) {
+    elements.addFileSummary.textContent = '파일 선택 필요';
+    return;
+  }
+  elements.addFileSummary.textContent = `${file.name} · ${formatBytes(file.size)}`;
+  if (elements.addFilePathInput.dataset.autofill === 'true') {
+    elements.addFilePathInput.value = joinVaultPath(state.currentPath, file.name);
+  }
+}
+
+function openMkdir() {
+  const vault = currentVault();
+  if (!vault || !vault.unlocked) {
+    if (vault) {
+      openUnlock(vault.name);
+    }
+    return;
+  }
+  elements.mkdirForm.reset();
+  elements.mkdirCurrentPath.value = currentDisplayPath();
+  openModal('mkdirModal');
+  elements.mkdirNameInput.focus();
+}
+
+function openDeleteEntry(path, type, name) {
+  elements.deleteEntryPath.value = path || '';
+  elements.deleteEntryType.value = type || '';
+  elements.deleteEntryLabel.value = `${type === 'directory' ? '폴더' : '파일'} · ${path || name || ''}`;
+  elements.deleteRecursiveInput.checked = false;
+  elements.deleteRecursiveField.classList.toggle('is-hidden', type !== 'directory');
+  elements.deleteEntryError.textContent = '';
+  openModal('deleteEntryModal');
+  elements.deleteEntrySubmitButton.focus();
 }
 
 async function loadEntries(path) {
@@ -806,6 +912,87 @@ async function handleCreate(event) {
     showResult('Vault 생성 실패', error.message);
   } finally {
     setBusy(elements.createSubmitButton, false);
+  }
+}
+
+async function handleAddFile(event) {
+  event.preventDefault();
+  const vault = currentVault();
+  if (!vault) {
+    return;
+  }
+
+  const file = elements.addFileInput.files && elements.addFileInput.files[0];
+  const targetPath = elements.addFilePathInput.value.trim();
+  if (!file || !targetPath) {
+    showResult('파일 추가 실패', '파일과 Vault 경로를 입력해주세요.');
+    return;
+  }
+
+  const formData = new FormData();
+  formData.append('file', file, file.name);
+  formData.append('path', targetPath);
+  formData.append('current_path', state.currentPath || '');
+
+  setBusy(elements.addFileSubmitButton, true);
+  try {
+    const data = await apiJsonUpload(`/api/vaults/${encodeURIComponent(vault.name)}/add`, formData, '파일 추가 업로드 중');
+    closeModal('addFileModal');
+    elements.addFileForm.reset();
+    elements.addFileSummary.textContent = '파일 선택 필요';
+    applyMutationResult(data);
+    showResult('파일 추가 완료', 'Vault에 파일을 추가했습니다.', {
+      vault: data.vault,
+      targetPath: data.targetPath,
+      commit: data.commit,
+      cachedTrees: data.cachedTrees,
+      uploadedBytes: formatBytes(data.uploadedBytes)
+    });
+  } catch (error) {
+    showResult('파일 추가 실패', error.message);
+  } finally {
+    setBusy(elements.addFileSubmitButton, false);
+  }
+}
+
+async function handleMkdir(event) {
+  event.preventDefault();
+  const vault = currentVault();
+  if (!vault) {
+    return;
+  }
+
+  const folderName = elements.mkdirNameInput.value.trim();
+  if (!folderName) {
+    showResult('폴더 생성 실패', '폴더 이름을 입력해주세요.');
+    return;
+  }
+
+  const targetPath = joinVaultPath(state.currentPath, folderName);
+  setBusy(elements.mkdirSubmitButton, true);
+  try {
+    const data = await withProgress('폴더 생성 중', () => apiJson(`/api/vaults/${encodeURIComponent(vault.name)}/mkdir`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: targetPath,
+        currentPath: state.currentPath || ''
+      })
+    }));
+
+    closeModal('mkdirModal');
+    elements.mkdirForm.reset();
+    applyMutationResult(data);
+    showResult('폴더 생성 완료', 'Vault에 폴더를 생성했습니다.', {
+      vault: data.vault,
+      targetPath: data.targetPath,
+      commit: data.commit,
+      cachedTrees: data.cachedTrees
+    });
+  } catch (error) {
+    showResult('폴더 생성 실패', error.message);
+  } finally {
+    setBusy(elements.mkdirSubmitButton, false);
   }
 }
 
@@ -953,6 +1140,53 @@ async function handleDestroy(event) {
   }
 }
 
+async function handleDeleteEntry(event) {
+  event.preventDefault();
+  const vault = currentVault();
+  if (!vault) {
+    return;
+  }
+
+  const path = elements.deleteEntryPath.value;
+  const type = elements.deleteEntryType.value;
+  const isDirectory = type === 'directory';
+  const endpoint = isDirectory ? 'rmdir' : 'remove';
+  const recursive = isDirectory && elements.deleteRecursiveInput.checked;
+
+  elements.deleteEntryError.textContent = '';
+  setBusy(elements.deleteEntrySubmitButton, true);
+  try {
+    const data = await withProgress(isDirectory ? '폴더 삭제 중' : '파일 삭제 중', () => apiJson(`/api/vaults/${encodeURIComponent(vault.name)}/${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path,
+        currentPath: state.currentPath || '',
+        recursive
+      })
+    }));
+
+    closeModal('deleteEntryModal');
+    applyMutationResult(data);
+    showResult(isDirectory ? '폴더 삭제 완료' : '파일 삭제 완료', '선택한 항목을 Vault에서 삭제했습니다.', {
+      vault: data.vault,
+      targetPath: data.targetPath,
+      recursive: data.recursive,
+      commit: data.commit,
+      cachedTrees: data.cachedTrees
+    });
+  } catch (error) {
+    if (isDirectory && error.message.includes('directory not empty')) {
+      elements.deleteRecursiveInput.checked = true;
+      elements.deleteEntryError.textContent = '폴더가 비어있지 않습니다. 하위 항목까지 삭제를 확인한 뒤 다시 삭제하세요.';
+      return;
+    }
+    showResult(isDirectory ? '폴더 삭제 실패' : '파일 삭제 실패', error.message);
+  } finally {
+    setBusy(elements.deleteEntrySubmitButton, false);
+  }
+}
+
 function updateFolderSummary() {
   const files = Array.from(elements.folderInput.files || []);
   if (files.length === 0) {
@@ -974,14 +1208,23 @@ function wireEvents() {
     elements.vaultNameInput.focus();
   });
   elements.unlockButton.addEventListener('click', () => openUnlock(state.activeVault));
+  elements.addFileButton.addEventListener('click', openAddFile);
+  elements.mkdirButton.addEventListener('click', openMkdir);
   elements.lockButton.addEventListener('click', handleLock);
   elements.destroyButton.addEventListener('click', () => openDestroy(state.activeVault));
   elements.quickScanButton.addEventListener('click', () => handleScan('quick'));
   elements.deepScanButton.addEventListener('click', () => handleScan('deep'));
   elements.folderInput.addEventListener('change', updateFolderSummary);
+  elements.addFileInput.addEventListener('change', updateAddFileSummary);
+  elements.addFilePathInput.addEventListener('input', () => {
+    elements.addFilePathInput.dataset.autofill = 'false';
+  });
   elements.createForm.addEventListener('submit', handleCreate);
+  elements.addFileForm.addEventListener('submit', handleAddFile);
+  elements.mkdirForm.addEventListener('submit', handleMkdir);
   elements.unlockForm.addEventListener('submit', handleUnlock);
   elements.destroyForm.addEventListener('submit', handleDestroy);
+  elements.deleteEntryForm.addEventListener('submit', handleDeleteEntry);
 
   document.querySelectorAll('[data-close]').forEach((button) => {
     button.addEventListener('click', () => closeModal(button.dataset.close));
