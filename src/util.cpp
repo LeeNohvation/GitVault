@@ -13,6 +13,8 @@
 void print_usage() {
     std::cout << "gitvault <command> [args] [--password <pw>]\n";
     std::cout << "\nCommands:\n";
+    std::cout << "  login (Log in to Dropbox and save a local refresh token)\n";
+    std::cout << "  logout (Remove the saved Dropbox refresh token)\n";
     std::cout << "  init <vault_name> [folder_path] (Initialize a vault and optionally upload a folder)\n";
     std::cout << "  destroy <vault_name> (Delete the local metadata and remote vault folder)\n";
     std::cout << "  add <vault_name> <local_path> <cloud_path>\n";
