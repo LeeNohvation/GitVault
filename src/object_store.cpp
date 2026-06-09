@@ -1,9 +1,12 @@
 #include "object_store.h"
 
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -24,6 +27,13 @@ std::string normalize_root_path(std::string root_path) {
       throw std::runtime_error("invalid root path: use format like \"/my_root\"");
     }
     return root_path;
+  }
+
+  bool is_object_hash_name(const std::string& name) {
+    return name.size() == 64 &&
+           std::all_of(name.begin(), name.end(), [](unsigned char ch) {
+             return std::isxdigit(ch) != 0;
+           });
   }
 }
 
@@ -228,6 +238,22 @@ bool ObjectStore::object_exists(const std::array<uint8_t, 32>& hash) const {
   return CloudAPI->exists(object_key(hash));
 }
 
+std::unordered_set<std::string> ObjectStore::remote_object_hashes() const {
+  if (!cloud_ready_) {
+    throw std::runtime_error("remote object index requires an initialized cloud session");
+  }
+
+  std::unordered_set<std::string> hashes;
+  for (auto name : CloudAPI->list_files("objects", true)) {
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (is_object_hash_name(name)) {
+      hashes.insert(std::move(name));
+    }
+  }
+  return hashes;
+}
+
 bool ObjectStore::remove_object(const std::array<uint8_t, 32>& hash) const {
   return CloudAPI->remove(object_key(hash));
 }
@@ -247,8 +273,7 @@ void ObjectStore::write_object_from_file(const std::array<uint8_t, 32>& hash,
 //    return;
 //  }
 
-  ByteVec data = read_file_bytes(path);
-  CloudAPI->put(key, data, true);
+  CloudAPI->put_file(key, path, true);
 }
 
 ByteVec ObjectStore::read_object(const std::array<uint8_t, 32>& hash) const {

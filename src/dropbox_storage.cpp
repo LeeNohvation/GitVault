@@ -2,8 +2,16 @@
 
 #include "json.hpp"
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
   using nlohmann::json;
@@ -262,7 +270,7 @@ void DropboxStorage::put(std::string_view path, const ByteVec& data, bool overwr
         return;
     }
     else if (res->status == 429) {
-      int retry;
+      int retry = 1;
 
       auto j = json::parse(res->body);
       // error 객체 존재 확인
@@ -292,6 +300,100 @@ void DropboxStorage::put(std::string_view path, const ByteVec& data, bool overwr
   }
 }
 
+void DropboxStorage::put_file(std::string_view path, const std::filesystem::path& file_path, bool overwrite) const {
+  require_initialized("put_file()");
+
+  std::error_code ec;
+  const auto file_size = std::filesystem::file_size(file_path, ec);
+  if (ec) {
+    throw std::runtime_error("failed to read upload file size: " + file_path.string());
+  }
+
+  const int max_attempts = 5;
+  int attempt = 0;
+
+  while (true) {
+    ++attempt;
+    thread_local httplib::SSLClient client("content.dropboxapi.com", 443);
+    client.set_keep_alive(true);
+
+    httplib::Headers headers = {
+        {"Authorization", "Bearer " + access_token_},
+        {"Dropbox-API-Arg",
+            json{
+                {"path", build_dropbox_path(path)},
+                {"mode", overwrite ? "overwrite" : "add"},
+                {"autorename", !overwrite},
+            }.dump()},
+    };
+
+    auto input = std::make_shared<std::ifstream>(file_path, std::ios::binary);
+    if (!*input) {
+      throw std::runtime_error("failed to open upload file: " + file_path.string());
+    }
+
+    httplib::ContentProvider provider =
+        [input](size_t offset, size_t length, httplib::DataSink& sink) {
+          input->clear();
+          input->seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+          if (!*input) {
+            return false;
+          }
+
+          std::array<char, 64 * 1024> buffer{};
+          size_t remaining = length;
+          while (remaining > 0) {
+            const size_t wanted = std::min(remaining, buffer.size());
+            input->read(buffer.data(), static_cast<std::streamsize>(wanted));
+            const auto got = input->gcount();
+            if (got <= 0) {
+              return false;
+            }
+            if (!sink.write(buffer.data(), static_cast<size_t>(got))) {
+              return false;
+            }
+            remaining -= static_cast<size_t>(got);
+          }
+          return true;
+        };
+
+    auto res = client.Post("/2/files/upload",
+                           headers,
+                           static_cast<size_t>(file_size),
+                           std::move(provider),
+                           "application/octet-stream");
+    if (!res) {
+      throw std::runtime_error("Upload failed (network/TLS)");
+    }
+    if (res->status == 200) {
+      return;
+    }
+    if (res->status == 429) {
+      int retry = 1;
+      auto j = json::parse(res->body);
+      if (j.contains("error") && j["error"].is_object()) {
+        auto& err = j["error"];
+        if (err.contains("retry_after") && err["retry_after"].is_number_integer()) {
+          retry = err["retry_after"].get<int>();
+        }
+      }
+      if (retry <= 0) {
+        retry = 1;
+      }
+      retry = std::max(retry, attempt);
+      std::cerr << "\nRetry attempt " << attempt
+                << ", sleeping " << retry << "s, Too many files"
+                << std::endl;
+      if (attempt >= max_attempts) {
+        throw std::runtime_error("Upload failed after too many retries (429)");
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(retry));
+      continue;
+    }
+    throw std::runtime_error("Upload /2/files/upload failed. HTTP " + std::to_string(res->status) + ": " + res->body);
+  }
+}
+
 // path에 있는 파일을 다운 받아옴
 ByteVec DropboxStorage::get(std::string_view path) const {
   require_initialized("get()");
@@ -309,6 +411,65 @@ ByteVec DropboxStorage::get(std::string_view path) const {
 
   const auto* bytes = reinterpret_cast<const uint8_t*>(res->body.data());
   return ByteVec(bytes, bytes + res->body.size());
+}
+
+std::vector<std::string> DropboxStorage::list_files(std::string_view path, bool recursive) const {
+  require_initialized("list_files()");
+  require_relative_path(path);
+
+  thread_local httplib::SSLClient client("api.dropboxapi.com", 443);
+  client.set_keep_alive(true);
+
+  std::vector<std::string> files;
+  std::string cursor;
+  bool has_more = false;
+
+  auto append_entries = [&files](const json& body) {
+    if (!body.contains("entries") || !body["entries"].is_array()) {
+      return;
+    }
+    for (const auto& entry : body["entries"]) {
+      if (!entry.is_object() || entry.value<std::string>(".tag", "") != "file") {
+        continue;
+      }
+      std::string name = entry.value<std::string>("name", "");
+      if (!name.empty()) {
+        files.push_back(std::move(name));
+      }
+    }
+  };
+
+  {
+    auto res = client.Post("/2/files/list_folder",
+                           {{"Authorization", "Bearer " + access_token_}},
+                           json{
+                               {"path", build_dropbox_path(path)},
+                               {"recursive", recursive},
+                               {"include_deleted", false},
+                               {"include_has_explicit_shared_members", false},
+                               {"include_mounted_folders", true},
+                           }.dump(),
+                           "application/json");
+    check(res, 200, "List folder /2/files/list_folder");
+    auto body = json::parse(res->body);
+    append_entries(body);
+    cursor = body.value<std::string>("cursor", "");
+    has_more = body.value("has_more", false);
+  }
+
+  while (has_more) {
+    auto res = client.Post("/2/files/list_folder/continue",
+                           {{"Authorization", "Bearer " + access_token_}},
+                           json{{"cursor", cursor}}.dump(),
+                           "application/json");
+    check(res, 200, "List folder /2/files/list_folder/continue");
+    auto body = json::parse(res->body);
+    append_entries(body);
+    cursor = body.value<std::string>("cursor", "");
+    has_more = body.value("has_more", false);
+  }
+
+  return files;
 }
 
 // path 경로의 파일이 존재하는지 확인. 있으면 true, 없으면 false

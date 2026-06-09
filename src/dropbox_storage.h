@@ -7,6 +7,7 @@
 #include "httplib.h"
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "API.h"
 #include "util.h"
@@ -29,7 +30,9 @@ public:
     void fetch(std::string access_token, std::string root_path) override;
     bool destroy(std::string access_token, std::string root_path) override;
     void put(std::string_view path, const ByteVec& data, bool overwrite = true) const override;
+    void put_file(std::string_view path, const std::filesystem::path& file_path, bool overwrite = true) const override;
     ByteVec get(std::string_view path) const override;
+    std::vector<std::string> list_files(std::string_view path, bool recursive = false) const override;
     bool exists(std::string_view path) const override;
     bool remove(std::string_view path) const override;
 };

@@ -90,10 +90,18 @@ button {
   font-weight: 700;
 }
 
+.progress-copy span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .progress-copy span:last-child {
   flex: 0 0 auto;
   color: var(--muted);
   font-weight: 650;
+  white-space: nowrap;
 }
 
 .progress-track {
@@ -722,17 +730,51 @@ button {
 
 .file-preview {
   margin: 14px 16px 0;
-  padding: 14px;
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: #f8faf7;
   color: #1d2420;
+}
+
+.file-preview.is-text {
+  padding: 14px;
+}
+
+.file-preview-text {
+  margin: 0;
   font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   font-size: 12px;
   line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.file-preview.is-image {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+}
+
+.file-preview-image {
+  display: block;
+  max-width: 100%;
+  max-height: 520px;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.file-preview.is-pdf {
+  overflow: hidden;
+}
+
+.file-preview-frame {
+  display: block;
+  width: 100%;
+  height: min(64vh, 560px);
+  min-height: 360px;
+  border: 0;
 }
 
 .result-meta {

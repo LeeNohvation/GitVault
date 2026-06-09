@@ -82,6 +82,8 @@ const elements = {
   filePreview: byId('filePreview')
 };
 
+let activeFilePreviewUrl = null;
+
 function icon(name) {
   return `<svg class="icon"><use href="#icon-${name}"></use></svg>`;
 }
@@ -135,7 +137,14 @@ function openModal(id) {
 }
 
 function closeModal(id) {
-  byId(id).classList.remove('is-open');
+  const modal = byId(id);
+  if (!modal) {
+    return;
+  }
+  modal.classList.remove('is-open');
+  if (id === 'fileModal') {
+    clearFilePreview();
+  }
 }
 
 const labelMap = {
@@ -328,22 +337,51 @@ function scanResultHasProblems(data, issues) {
 }
 
 let activeProgressId = 0;
+let activeProgressState = null;
+let activeProgressContext = null;
 
-function beginProgress(label, percent = null) {
+function progressText(percent, detail) {
+  const value = `${Math.round(Math.max(0, Math.min(100, percent)))}%`;
+  return detail ? `${value} · ${detail}` : value;
+}
+
+function clearProgressTimer(id) {
+  if (!activeProgressState || activeProgressState.id !== id || !activeProgressState.timer) {
+    return;
+  }
+  window.clearInterval(activeProgressState.timer);
+  activeProgressState.timer = null;
+}
+
+function beginProgress(label, percent = 0) {
+  if (activeProgressState && activeProgressState.timer) {
+    window.clearInterval(activeProgressState.timer);
+  }
   activeProgressId += 1;
   const id = activeProgressId;
+  activeProgressState = {
+    id,
+    measured: false,
+    timer: null
+  };
   elements.progressLabel.textContent = label;
-  elements.progressValue.textContent = percent === null ? '' : `${Math.round(percent)}%`;
-  elements.progressFill.style.width = percent === null ? '' : `${Math.max(0, Math.min(100, percent))}%`;
+  elements.progressValue.textContent = progressText(percent);
+  elements.progressFill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
   elements.progressFill.style.transform = '';
   elements.commandProgress.classList.add('is-active');
-  elements.commandProgress.classList.toggle('is-indeterminate', percent === null);
+  elements.commandProgress.classList.remove('is-indeterminate');
   return id;
 }
 
-function setProgress(id, percent, label) {
+function setProgress(id, percent, label, detail, options = {}) {
   if (id !== activeProgressId) {
     return;
+  }
+  if (options.measured) {
+    if (activeProgressState && activeProgressState.id === id) {
+      activeProgressState.measured = true;
+    }
+    clearProgressTimer(id);
   }
   if (label) {
     elements.progressLabel.textContent = label;
@@ -352,30 +390,42 @@ function setProgress(id, percent, label) {
   elements.commandProgress.classList.remove('is-indeterminate');
   elements.progressFill.style.transform = '';
   elements.progressFill.style.width = `${clamped}%`;
-  elements.progressValue.textContent = `${Math.round(clamped)}%`;
+  elements.progressValue.textContent = progressText(clamped, detail);
+}
+
+function startEstimatedProgress(id, label, detail = '서버 처리 중', start = 3, cap = 92, options = {}) {
+  if (id !== activeProgressId || !activeProgressState) {
+    return;
+  }
+  clearProgressTimer(id);
+  if (options.force) {
+    activeProgressState.measured = false;
+  }
+  const startedAt = Date.now();
+  activeProgressState.timer = window.setInterval(() => {
+    if (id !== activeProgressId || !activeProgressState || activeProgressState.measured) {
+      clearProgressTimer(id);
+      return;
+    }
+    const elapsed = Date.now() - startedAt;
+    const eased = 1 - Math.exp(-elapsed / 2400);
+    setProgress(id, start + ((cap - start) * eased), label, detail);
+  }, 180);
 }
 
 function setIndeterminateProgress(id, label) {
-  if (id !== activeProgressId) {
-    return;
-  }
-  if (label) {
-    elements.progressLabel.textContent = label;
-  }
-  elements.progressValue.textContent = '';
-  elements.progressFill.style.width = '';
-  elements.progressFill.style.transform = '';
-  elements.commandProgress.classList.add('is-indeterminate');
+  startEstimatedProgress(id, label, '진행률 계산 중', 8, 90, { force: true });
 }
 
 function endProgress(id) {
   if (id !== activeProgressId) {
     return;
   }
+  clearProgressTimer(id);
   elements.commandProgress.classList.remove('is-indeterminate');
   elements.progressFill.style.transform = '';
   elements.progressFill.style.width = '100%';
-  elements.progressValue.textContent = '100%';
+  elements.progressValue.textContent = progressText(100);
   window.setTimeout(() => {
     if (id !== activeProgressId) {
       return;
@@ -383,21 +433,33 @@ function endProgress(id) {
     elements.commandProgress.classList.remove('is-active');
     elements.progressValue.textContent = '';
     elements.progressFill.style.width = '';
+    activeProgressState = null;
   }, 220);
 }
 
 async function withProgress(label, task) {
-  const progressId = beginProgress(label);
+  const progressId = beginProgress(label, 0);
+  const previousContext = activeProgressContext;
+  activeProgressContext = { id: progressId, label };
+  startEstimatedProgress(progressId, label);
   try {
     return await task(progressId);
   } finally {
+    activeProgressContext = previousContext;
     endProgress(progressId);
   }
 }
 
 async function apiJson(url, options = {}) {
-  const response = await fetch(url, options);
-  const text = await response.text();
+  const { progress, ...fetchOptions } = options;
+  const progressContext = progress === false ? null : (progress || activeProgressContext);
+  if (progressContext) {
+    setProgress(progressContext.id, 5, progressContext.label, '요청 전송');
+  }
+  const response = await fetch(url, fetchOptions);
+  const text = progressContext
+    ? await readResponseTextWithProgress(response, progressContext.id, `${progressContext.label} 응답 수신 중`)
+    : await response.text();
   let data = {};
   try {
     data = text ? JSON.parse(text) : {};
@@ -411,6 +473,68 @@ async function apiJson(url, options = {}) {
   return data;
 }
 
+function responseContentLength(response, preferredHeader) {
+  const preferred = preferredHeader ? Number(response.headers.get(preferredHeader) || 0) : 0;
+  if (Number.isFinite(preferred) && preferred > 0) {
+    return preferred;
+  }
+  const contentLength = Number(response.headers.get('Content-Length') || 0);
+  return Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0;
+}
+
+function byteProgressDetail(loaded, total) {
+  if (total > 0) {
+    return `${formatBytes(loaded)} / ${formatBytes(total)}`;
+  }
+  return `${formatBytes(loaded)} 수신`;
+}
+
+async function readResponseBlobWithProgress(response, progressId, label, totalOverride = 0) {
+  const total = Number(totalOverride || responseContentLength(response));
+  const contentType = response.headers.get('Content-Type') || '';
+  if (!response.body || !response.body.getReader) {
+    const blob = await response.blob();
+    const loaded = blob.size || total;
+    setProgress(progressId, 100, label, byteProgressDetail(loaded, total), { measured: true });
+    return blob;
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    chunks.push(value);
+    loaded += value.byteLength;
+    const percent = total > 0 ? (loaded / total) * 100 : Math.min(95, 20 + (chunks.length * 8));
+    setProgress(progressId, percent, label, byteProgressDetail(loaded, total), { measured: true });
+  }
+
+  if (loaded === 0 && total === 0) {
+    setProgress(progressId, 100, label, '응답 없음', { measured: true });
+  } else {
+    setProgress(progressId, 100, label, byteProgressDetail(loaded, total || loaded), { measured: true });
+  }
+  return new Blob(chunks, { type: contentType });
+}
+
+async function readResponseTextWithProgress(response, progressId, label, totalOverride = 0) {
+  const blob = await readResponseBlobWithProgress(response, progressId, label, totalOverride);
+  return blob.text();
+}
+
+async function fetchBlobWithProgress(url, options, progressId, label, config = {}) {
+  setProgress(progressId, 5, label, '요청 전송');
+  const response = await fetch(url, options);
+  const total = responseContentLength(response, config.totalHeader);
+  const bodyLabel = total > 0 ? `${label} 다운로드 중` : `${label} 응답 수신 중`;
+  const blob = await readResponseBlobWithProgress(response, progressId, bodyLabel, total);
+  return { response, blob };
+}
+
 function sleep(ms) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
@@ -422,8 +546,8 @@ async function waitForScanJob(jobId, progressId, label) {
     const percent = Number(progress.percent);
     const processed = Number(progress.processed || 0);
     const total = Number(progress.total || 0);
-    const progressLabel = total > 0 ? `${label} (${processed}/${total})` : label;
-    setProgress(progressId, Number.isFinite(percent) ? percent : (data.done ? 100 : 0), progressLabel);
+    const detail = total > 0 ? `${processed}/${total}` : '';
+    setProgress(progressId, Number.isFinite(percent) ? percent : (data.done ? 100 : 0), label, detail, { measured: true });
     if (data.done) {
       return data;
     }
@@ -431,23 +555,151 @@ async function waitForScanJob(jobId, progressId, label) {
   }
 }
 
-function apiJsonUpload(url, formData, label) {
+function makeProgressJobId() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return window.crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function uploadFileLabel(file) {
+  return file && (file.webkitRelativePath || file.name) ? (file.webkitRelativePath || file.name) : '';
+}
+
+function uploadFilesSize(files) {
+  return files.reduce((sum, file) => sum + Number(file.size || 0), 0);
+}
+
+function currentUploadFile(files, loaded, total) {
+  if (!files.length) {
+    return '';
+  }
+  const totalFileBytes = uploadFilesSize(files);
+  if (totalFileBytes <= 0) {
+    return uploadFileLabel(files[0]);
+  }
+  const estimatedFileBytes = total > 0
+    ? Math.min(totalFileBytes, (loaded / total) * totalFileBytes)
+    : Math.min(totalFileBytes, loaded);
+  let seen = 0;
+  for (const file of files) {
+    seen += Number(file.size || 0);
+    if (estimatedFileBytes <= seen) {
+      return uploadFileLabel(file);
+    }
+  }
+  return uploadFileLabel(files[files.length - 1]);
+}
+
+function stagedPercent(stage, totalStages, stagePercent) {
+  const total = Math.max(1, Number(totalStages || 1));
+  const currentStage = Math.max(1, Math.min(total, Number(stage || 1)));
+  const inner = Math.max(0, Math.min(100, Number(stagePercent || 0))) / 100;
+  return ((currentStage - 1 + inner) / total) * 100;
+}
+
+function stagePrefix(stage, totalStages) {
+  return `(${stage}/${totalStages})`;
+}
+
+function setStagedProgress(id, stage, totalStages, stagePercent, label, detail, options = {}) {
+  setProgress(
+    id,
+    stagedPercent(stage, totalStages, stagePercent),
+    `${stagePrefix(stage, totalStages)} ${label}`,
+    detail,
+    options
+  );
+}
+
+function serverProgressLabel(data) {
+  const currentFile = data.currentFile || '';
+  const label = data.label || '서버 처리 중...';
+  return currentFile ? `${currentFile} ${label}` : label;
+}
+
+async function pollUploadProgress(jobId, progressId, state) {
+  while (!state.stop) {
+    try {
+      const data = await apiJson(`/api/progress/${encodeURIComponent(jobId)}`, { progress: false });
+      const stage = Number(data.stage || 2);
+      const totalStages = Number(data.totalStages || 3);
+      const stagePercent = Number(data.stagePercent || 0);
+      setStagedProgress(
+        progressId,
+        stage,
+        totalStages,
+        stagePercent,
+        serverProgressLabel(data),
+        data.detail || '',
+        { measured: true }
+      );
+      if (data.done) {
+        return;
+      }
+    } catch (error) {
+      // The server creates this job after the browser upload is fully received.
+    }
+    await sleep(350);
+  }
+}
+
+function apiJsonUpload(url, formData, label, options = {}) {
   const progressId = beginProgress(label, 0);
+  const uploadFiles = options.files || [];
+  const progressJobId = makeProgressJobId();
+  const pollState = { stop: false };
+  let polling = null;
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
     xhr.responseType = 'text';
+    xhr.setRequestHeader('X-GitVault-Progress-Id', progressJobId);
 
     xhr.upload.onprogress = (event) => {
       if (!event.lengthComputable) {
-        setIndeterminateProgress(progressId, label);
+        const currentFile = currentUploadFile(uploadFiles, event.loaded, event.total);
+        setStagedProgress(
+          progressId,
+          1,
+          3,
+          Math.min(95, event.loaded / Math.max(1, uploadFilesSize(uploadFiles)) * 100),
+          currentFile ? `${currentFile} 업로드 중...` : `${label} 업로드 중...`,
+          `${formatBytes(event.loaded)} 전송`,
+          { measured: true }
+        );
         return;
       }
-      setProgress(progressId, (event.loaded / event.total) * 85, label);
+      const currentFile = currentUploadFile(uploadFiles, event.loaded, event.total);
+      setStagedProgress(
+        progressId,
+        1,
+        3,
+        (event.loaded / event.total) * 100,
+        currentFile ? `${currentFile} 업로드 중...` : `${label} 업로드 중...`,
+        byteProgressDetail(event.loaded, event.total),
+        { measured: true }
+      );
     };
 
     xhr.upload.onload = () => {
-      setIndeterminateProgress(progressId, 'Vault 생성 처리 중');
+      setStagedProgress(progressId, 1, 3, 100, `${label} 업로드 완료`, '서버 처리 시작', { measured: true });
+      polling = pollUploadProgress(progressJobId, progressId, pollState);
+    };
+
+    xhr.onprogress = (event) => {
+      if (!event.lengthComputable) {
+        return;
+      }
+      setStagedProgress(
+        progressId,
+        3,
+        3,
+        90 + ((event.loaded / event.total) * 10),
+        `${label} 결과 수신 중...`,
+        byteProgressDetail(event.loaded, event.total),
+        { measured: true }
+      );
     };
 
     xhr.onload = () => {
@@ -462,11 +714,18 @@ function apiJsonUpload(url, formData, label) {
         reject(new Error(data.error || `HTTP ${xhr.status}`));
         return;
       }
+      setStagedProgress(progressId, 3, 3, 100, `${label} 완료`, '', { measured: true });
       resolve(data);
     };
 
     xhr.onerror = () => reject(new Error('network request failed'));
-    xhr.onloadend = () => endProgress(progressId);
+    xhr.onloadend = () => {
+      pollState.stop = true;
+      if (polling) {
+        polling.catch(() => {});
+      }
+      endProgress(progressId);
+    };
     xhr.send(formData);
   });
 }
@@ -663,6 +922,85 @@ function joinVaultPath(base, name) {
   return [base, name].filter(Boolean).join('/');
 }
 
+function fileExtension(path) {
+  const name = String(path).split(/[?#]/)[0].split('/').pop() || '';
+  const dotIndex = name.lastIndexOf('.');
+  return dotIndex >= 0 ? name.slice(dotIndex).toLowerCase() : '';
+}
+
+function previewKindFor(path, contentType) {
+  const type = String(contentType || '').split(';')[0].trim().toLowerCase();
+  if (type === 'application/pdf') {
+    return 'pdf';
+  }
+  if (type === 'image/png' || type === 'image/jpeg') {
+    return 'image';
+  }
+  if (type.startsWith('text/')) {
+    return 'text';
+  }
+
+  const ext = fileExtension(path);
+  if (ext === '.pdf') {
+    return 'pdf';
+  }
+  if (ext === '.png' || ext === '.jpg' || ext === '.jpeg') {
+    return 'image';
+  }
+  return 'text';
+}
+
+function previewLabel(kind, path) {
+  const ext = fileExtension(path);
+  if (kind === 'pdf') {
+    return 'PDF';
+  }
+  if (kind === 'image') {
+    return ext === '.png' ? 'PNG' : 'JPG';
+  }
+  return ext === '.txt' ? 'TXT' : '텍스트';
+}
+
+function clearFilePreview() {
+  if (activeFilePreviewUrl) {
+    URL.revokeObjectURL(activeFilePreviewUrl);
+    activeFilePreviewUrl = null;
+  }
+  elements.filePreview.className = 'file-preview';
+  elements.filePreview.innerHTML = '';
+}
+
+function setFilePreviewHeader(path, size, kind) {
+  elements.fileTitle.textContent = path.split('/').pop() || path;
+  elements.fileMeta.textContent = `${path} · ${formatBytes(size)} · ${previewLabel(kind, path)}`;
+}
+
+function renderTextPreview(text) {
+  elements.filePreview.classList.add('is-text');
+  const pre = document.createElement('pre');
+  pre.className = 'file-preview-text';
+  pre.textContent = text;
+  elements.filePreview.appendChild(pre);
+}
+
+function renderImagePreview(path, url) {
+  elements.filePreview.classList.add('is-image');
+  const image = document.createElement('img');
+  image.className = 'file-preview-image';
+  image.src = url;
+  image.alt = `${path.split('/').pop() || path} 미리보기`;
+  elements.filePreview.appendChild(image);
+}
+
+function renderPdfPreview(path, url) {
+  elements.filePreview.classList.add('is-pdf');
+  const frame = document.createElement('iframe');
+  frame.className = 'file-preview-frame';
+  frame.title = `${path.split('/').pop() || path} 미리보기`;
+  frame.src = url;
+  elements.filePreview.appendChild(frame);
+}
+
 function selectVault(name) {
   const vault = state.vaults.find((item) => item.name === name);
   if (!vault) {
@@ -806,30 +1144,47 @@ async function previewFile(path) {
 
   try {
     const url = `/api/vaults/${encodeURIComponent(vault.name)}/file?path=${encodeURIComponent(path)}`;
-    const response = await withProgress('파일 여는 중', () => fetch(url));
+    const { response, blob } = await withProgress('파일 여는 중', (progressId) =>
+      fetchBlobWithProgress(url, {}, progressId, '파일 다운로드 중', { totalHeader: 'X-GitVault-File-Size' })
+    );
     if (!response.ok) {
       let message = `HTTP ${response.status}`;
       try {
-        const data = await response.json();
+        const data = JSON.parse(await blob.text());
         message = data.error || message;
       } catch (error) {
-        message = await response.text();
+        message = await blob.text();
       }
       throw new Error(message);
     }
 
-    let text = await response.text();
-    const size = Number(response.headers.get('X-GitVault-File-Size') || text.length);
-    const clipped = text.length > 120000;
-    if (clipped) {
-      text = `${text.slice(0, 120000)}\n\n[preview truncated]`;
+    const kind = previewKindFor(path, response.headers.get('Content-Type'));
+    const declaredSize = Number(response.headers.get('X-GitVault-File-Size') || blob.size);
+    clearFilePreview();
+
+    if (kind === 'text') {
+      let text = await blob.text();
+      const size = declaredSize || text.length;
+      const clipped = text.length > 120000;
+      if (clipped) {
+        text = `${text.slice(0, 120000)}\n\n[preview truncated]`;
+      }
+      setFilePreviewHeader(path, size, kind);
+      renderTextPreview(text);
+    } else {
+      const size = declaredSize || blob.size;
+      activeFilePreviewUrl = URL.createObjectURL(blob);
+      setFilePreviewHeader(path, size, kind);
+      if (kind === 'image') {
+        renderImagePreview(path, activeFilePreviewUrl);
+      } else {
+        renderPdfPreview(path, activeFilePreviewUrl);
+      }
     }
 
-    elements.fileTitle.textContent = path.split('/').pop() || path;
-    elements.fileMeta.textContent = `${path} · ${formatBytes(size)}`;
-    elements.filePreview.textContent = text;
     openModal('fileModal');
   } catch (error) {
+    clearFilePreview();
     showResult('파일 열기 실패', error.message);
   }
 }
@@ -887,7 +1242,7 @@ async function handleCreate(event) {
   });
 
   try {
-    const data = await apiJsonUpload('/api/vaults', formData, 'Vault 생성 업로드 중');
+    const data = await apiJsonUpload('/api/vaults', formData, 'Vault 생성', { files });
 
     closeModal('createModal');
     elements.createForm.reset();
@@ -936,7 +1291,12 @@ async function handleAddFile(event) {
 
   setBusy(elements.addFileSubmitButton, true);
   try {
-    const data = await apiJsonUpload(`/api/vaults/${encodeURIComponent(vault.name)}/add`, formData, '파일 추가 업로드 중');
+    const data = await apiJsonUpload(
+      `/api/vaults/${encodeURIComponent(vault.name)}/add`,
+      formData,
+      '파일 추가',
+      { files: [file] }
+    );
     closeModal('addFileModal');
     elements.addFileForm.reset();
     elements.addFileSummary.textContent = '파일 선택 필요';

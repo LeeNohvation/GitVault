@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -53,6 +54,21 @@ namespace {
   std::mutex g_scan_jobs_mutex;
   std::unordered_map<std::string, ScanJob> g_scan_jobs;
   std::atomic<uint64_t> g_scan_job_counter{0};
+
+  struct UploadProgressJob {
+    std::string id;
+    int stage = 1;
+    int total_stages = 3;
+    double stage_percent = 0.0;
+    std::string label;
+    std::string current_file;
+    std::string detail;
+    bool done = false;
+    std::string error;
+  };
+
+  std::mutex g_upload_progress_mutex;
+  std::unordered_map<std::string, UploadProgressJob> g_upload_progress_jobs;
 
   class WebError : public std::runtime_error {
   public:
@@ -133,6 +149,131 @@ namespace {
 
   void send_error(httplib::Response& res, int status, const std::string& message) {
     send_json(res, json{{"ok", false}, {"error", message}}, status);
+  }
+
+  std::string upload_progress_id(const httplib::Request& req) {
+    if (!req.has_header("X-GitVault-Progress-Id")) {
+      return "";
+    }
+    return req.get_header_value("X-GitVault-Progress-Id");
+  }
+
+  json upload_progress_to_json(const UploadProgressJob& job) {
+    return ok_json({
+        {"jobId", job.id},
+        {"stage", job.stage},
+        {"totalStages", job.total_stages},
+        {"stagePercent", std::max(0.0, std::min(100.0, job.stage_percent))},
+        {"label", job.label},
+        {"currentFile", job.current_file},
+        {"detail", job.detail},
+        {"done", job.done},
+        {"error", job.error},
+    });
+  }
+
+  void begin_upload_progress(const std::string& id,
+                             int stage,
+                             int total_stages,
+                             const std::string& label) {
+    if (id.empty()) {
+      return;
+    }
+    UploadProgressJob job;
+    job.id = id;
+    job.stage = stage;
+    job.total_stages = total_stages;
+    job.label = label;
+    std::lock_guard<std::mutex> lock(g_upload_progress_mutex);
+    g_upload_progress_jobs[id] = std::move(job);
+  }
+
+  void update_upload_progress(const std::string& id,
+                              int stage,
+                              int total_stages,
+                              double stage_percent,
+                              const std::string& label,
+                              const std::string& current_file = "",
+                              const std::string& detail = "") {
+    if (id.empty()) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(g_upload_progress_mutex);
+    auto& job = g_upload_progress_jobs[id];
+    job.id = id;
+    job.stage = stage;
+    job.total_stages = total_stages;
+    job.stage_percent = std::max(0.0, std::min(100.0, stage_percent));
+    job.label = label;
+    job.current_file = current_file;
+    job.detail = detail;
+  }
+
+  void finish_upload_progress(const std::string& id, const std::string& error = "") {
+    if (id.empty()) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(g_upload_progress_mutex);
+    auto& job = g_upload_progress_jobs[id];
+    job.id = id;
+    job.stage = job.total_stages;
+    job.stage_percent = 100.0;
+    job.done = true;
+    job.error = error;
+    if (!error.empty()) {
+      job.label = "작업 실패";
+    }
+  }
+
+  UploadProgressJob upload_progress_snapshot(const std::string& id) {
+    std::lock_guard<std::mutex> lock(g_upload_progress_mutex);
+    auto it = g_upload_progress_jobs.find(id);
+    if (it == g_upload_progress_jobs.end()) {
+      throw WebError(404, "progress job not found");
+    }
+    return it->second;
+  }
+
+  std::string progress_job_path_param(const httplib::Request& req) {
+    auto it = req.path_params.find("id");
+    if (it == req.path_params.end() || it->second.empty()) {
+      throw WebError(400, "progress job id is required");
+    }
+    return it->second;
+  }
+
+  std::string operation_label(const OperationProgress& progress) {
+    if (progress.phase == "encrypt") {
+      return "암호화 중...";
+    }
+    if (progress.phase == "upload") {
+      return "Dropbox 업로드 중...";
+    }
+    return "메타데이터 준비 중...";
+  }
+
+  std::string lower_extension(const std::string& path) {
+    std::string ext = fs::path(path).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return ext;
+  }
+
+  std::string preview_content_type(const std::string& path) {
+    const std::string ext = lower_extension(path);
+    if (ext == ".txt") {
+      return "text/plain; charset=utf-8";
+    }
+    if (ext == ".pdf") {
+      return "application/pdf";
+    }
+    if (ext == ".png") {
+      return "image/png";
+    }
+    if (ext == ".jpg" || ext == ".jpeg") {
+      return "image/jpeg";
+    }
+    return "application/octet-stream";
   }
 
   json parse_json_body(const httplib::Request& req) {
@@ -806,46 +947,67 @@ namespace {
   }
 
   void handle_create_vault(const httplib::Request& req, httplib::Response& res) {
-    if (!req.is_multipart_form_data()) {
-      throw WebError(400, "multipart form data is required");
-    }
+    const std::string progress_id = upload_progress_id(req);
+    begin_upload_progress(progress_id, 2, 3, "서버 업로드 파일 정리 중...");
 
-    std::string vault_name = normalize_vault_name(form_field(req, "vault_name"));
-    std::string password = form_field(req, "password");
-    if (password.empty()) {
-      throw WebError(400, "password is required");
-    }
-
-    fs::path upload_root = unique_upload_dir();
-    TempDirGuard upload_guard{upload_root};
-    auto [uploaded_files, uploaded_bytes] = save_uploaded_folder(req, upload_root);
-
-    fs::path local_vault_dir = metadata_root() / vault_name;
-    if (fs::exists(local_vault_dir)) {
-      std::error_code ec;
-      fs::remove_all(local_vault_dir, ec);
-      if (ec) {
-        throw WebError(500, "failed to replace existing local vault metadata");
+    try {
+      if (!req.is_multipart_form_data()) {
+        throw WebError(400, "multipart form data is required");
       }
+      std::string vault_name = normalize_vault_name(form_field(req, "vault_name"));
+      std::string password = form_field(req, "password");
+      if (password.empty()) {
+        throw WebError(400, "password is required");
+      }
+
+      fs::path upload_root = unique_upload_dir();
+      TempDirGuard upload_guard{upload_root};
+      update_upload_progress(progress_id, 2, 3, 3.0, "서버 업로드 파일 정리 중...");
+      auto [uploaded_files, uploaded_bytes] = save_uploaded_folder(req, upload_root);
+
+      fs::path local_vault_dir = metadata_root() / vault_name;
+      if (fs::exists(local_vault_dir)) {
+        std::error_code ec;
+        fs::remove_all(local_vault_dir, ec);
+        if (ec) {
+          throw WebError(500, "failed to replace existing local vault metadata");
+        }
+      }
+
+      update_upload_progress(progress_id, 2, 3, 8.0, "Dropbox Vault 준비 중...");
+      ObjectStore store;
+      store.init(access_token(), vault_name);
+      update_upload_progress(progress_id, 2, 3, 12.0, "암호화 키 준비 중...");
+      VaultEngine engine(store, password);
+      fs::path plain_dir = initial_plain_dir_for_vault(upload_root, vault_name);
+      auto progress = [progress_id](const OperationProgress& op) {
+        update_upload_progress(progress_id,
+                               2,
+                               3,
+                               std::max(12.0, op.percent),
+                               operation_label(op),
+                               op.path.string());
+      };
+      auto commit = uploaded_files == 0 ? engine.init_vault() : engine.lock_vault(plain_dir, progress);
+      update_upload_progress(progress_id, 3, 3, 15.0, "메타데이터 캐시 준비 중...");
+      size_t cached_trees = engine.cache_tree_objects();
+      update_upload_progress(progress_id, 3, 3, 85.0, "Vault 목록 갱신 중...");
+      set_unlocked_password(vault_name, password);
+      finish_upload_progress(progress_id);
+
+      send_json(res, ok_json({
+                         {"message", "Vault created"},
+                         {"vault", vault_name},
+                         {"commit", to_hex(commit)},
+                         {"cachedTrees", cached_trees},
+                         {"uploadedFiles", uploaded_files},
+                         {"uploadedBytes", uploaded_bytes},
+                         {"vaults", list_local_vaults()},
+                     }));
+    } catch (const std::exception& ex) {
+      finish_upload_progress(progress_id, ex.what());
+      throw;
     }
-
-    ObjectStore store;
-    store.init(access_token(), vault_name);
-    VaultEngine engine(store, password);
-    fs::path plain_dir = initial_plain_dir_for_vault(upload_root, vault_name);
-    auto commit = uploaded_files == 0 ? engine.init_vault() : engine.lock_vault(plain_dir);
-    size_t cached_trees = engine.cache_tree_objects();
-    set_unlocked_password(vault_name, password);
-
-    send_json(res, ok_json({
-                       {"message", "Vault created"},
-                       {"vault", vault_name},
-                       {"commit", to_hex(commit)},
-                       {"cachedTrees", cached_trees},
-                       {"uploadedFiles", uploaded_files},
-                       {"uploadedBytes", uploaded_bytes},
-                       {"vaults", list_local_vaults()},
-                   }));
   }
 
   void handle_unlock_vault(const httplib::Request& req, httplib::Response& res) {
@@ -1007,6 +1169,10 @@ namespace {
     send_json(res, scan_job_to_json(scan_job_snapshot(scan_job_path_param(req))));
   }
 
+  void handle_get_upload_progress(const httplib::Request& req, httplib::Response& res) {
+    send_json(res, upload_progress_to_json(upload_progress_snapshot(progress_job_path_param(req))));
+  }
+
   json mutation_response(const std::string& vault_name,
                          const std::string& current_path,
                          const std::array<uint8_t, 32>& commit,
@@ -1030,31 +1196,51 @@ namespace {
   }
 
   void handle_add_file(const httplib::Request& req, httplib::Response& res) {
-    std::string vault_name = vault_path_param(req);
-    std::string password = unlocked_password(vault_name);
-    if (!req.is_multipart_form_data()) {
-      throw WebError(400, "multipart form data is required");
+    const std::string progress_id = upload_progress_id(req);
+    begin_upload_progress(progress_id, 2, 3, "서버 업로드 파일 정리 중...");
+    try {
+      std::string vault_name = vault_path_param(req);
+      std::string password = unlocked_password(vault_name);
+      if (!req.is_multipart_form_data()) {
+        throw WebError(400, "multipart form data is required");
+      }
+
+      std::string display_path = normalize_vault_relative_path(form_field(req, "path"), false);
+      std::string current_path = normalize_vault_relative_path(form_field(req, "current_path"), true);
+
+      fs::path upload_root = unique_upload_dir();
+      TempDirGuard upload_guard{upload_root};
+      update_upload_progress(progress_id, 2, 3, 3.0, "서버 업로드 파일 정리 중...");
+      auto [local_file, uploaded_bytes] = save_uploaded_file(req, upload_root);
+
+      update_upload_progress(progress_id, 2, 3, 8.0, "Dropbox Vault 확인 중...");
+      ObjectStore store;
+      store.fetch(access_token(), vault_name);
+      update_upload_progress(progress_id, 2, 3, 12.0, "암호화 키 준비 중...");
+      VaultEngine engine(store, password);
+      std::string storage_path = display_path_to_storage_path(engine, vault_name, display_path);
+      auto progress = [progress_id](const OperationProgress& op) {
+        update_upload_progress(progress_id,
+                               2,
+                               3,
+                               std::max(12.0, op.percent),
+                               operation_label(op),
+                               op.path.string());
+      };
+      auto commit = engine.add(local_file, storage_path, progress);
+      update_upload_progress(progress_id, 3, 3, 15.0, "메타데이터 캐시 준비 중...");
+      size_t cached_trees = engine.cache_tree_objects();
+
+      json body = mutation_response(vault_name, current_path, commit, cached_trees);
+      body["message"] = "File added";
+      body["targetPath"] = display_path;
+      body["uploadedBytes"] = uploaded_bytes;
+      finish_upload_progress(progress_id);
+      send_json(res, body);
+    } catch (const std::exception& ex) {
+      finish_upload_progress(progress_id, ex.what());
+      throw;
     }
-
-    std::string display_path = normalize_vault_relative_path(form_field(req, "path"), false);
-    std::string current_path = normalize_vault_relative_path(form_field(req, "current_path"), true);
-
-    fs::path upload_root = unique_upload_dir();
-    TempDirGuard upload_guard{upload_root};
-    auto [local_file, uploaded_bytes] = save_uploaded_file(req, upload_root);
-
-    ObjectStore store;
-    store.fetch(access_token(), vault_name);
-    VaultEngine engine(store, password);
-    std::string storage_path = display_path_to_storage_path(engine, vault_name, display_path);
-    auto commit = engine.add(local_file, storage_path);
-    size_t cached_trees = engine.cache_tree_objects();
-
-    json body = mutation_response(vault_name, current_path, commit, cached_trees);
-    body["message"] = "File added";
-    body["targetPath"] = display_path;
-    body["uploadedBytes"] = uploaded_bytes;
-    send_json(res, body);
   }
 
   void handle_mkdir(const httplib::Request& req, httplib::Response& res) {
@@ -1149,9 +1335,10 @@ namespace {
     std::string body(data.begin(), data.end());
     res.status = 200;
     res.set_header("Cache-Control", "no-store");
+    res.set_header("X-Content-Type-Options", "nosniff");
     res.set_header("X-GitVault-File-Path", path);
     res.set_header("X-GitVault-File-Size", std::to_string(data.size()));
-    res.set_content(body.data(), body.size(), "application/octet-stream");
+    res.set_content(body.data(), body.size(), preview_content_type(path));
   }
 
   void configure_routes(httplib::Server& server) {
@@ -1182,6 +1369,7 @@ namespace {
                                                           httplib::Response& res) {
       handle_scan_vault(req, res, true);
     }));
+    server.Get("/api/progress/:id", guarded(handle_get_upload_progress));
     server.Get("/api/scan-jobs/:id", guarded(handle_get_scan_job));
     server.Get("/api/vaults/:name/entries", guarded(handle_list_entries));
     server.Get("/api/vaults/:name/file", guarded(handle_read_file));

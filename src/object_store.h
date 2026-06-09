@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <unordered_set>
 
 #include "API.h"
 #include "dropbox_storage.h"
@@ -48,6 +49,7 @@ public:
 
   std::string object_key(const std::array<uint8_t, 32>& hash) const;
   bool object_exists(const std::array<uint8_t, 32>& hash) const;
+  std::unordered_set<std::string> remote_object_hashes() const;
   bool remove_object(const std::array<uint8_t, 32>& hash) const;
   void write_object(const std::array<uint8_t, 32>& hash, const ByteVec& data) const;
   void write_object_from_file(const std::array<uint8_t, 32>& hash, const std::filesystem::path& path) const;

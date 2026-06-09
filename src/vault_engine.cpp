@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <memory>
+#include <unordered_set>
 
 namespace {
     constexpr size_t kIvSize = 16;
@@ -68,6 +70,67 @@ namespace {
       }
       issues->push_back(ScanIssue{path, type, detail});
     }
+
+    struct PlainInputStats {
+      size_t files = 0;
+      uint64_t bytes = 0;
+    };
+
+    PlainInputStats count_plain_input(const std::filesystem::path& root) {
+      PlainInputStats stats;
+      if (!std::filesystem::exists(root)) {
+        return stats;
+      }
+      for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        if (!entry.is_regular_file()) {
+          continue;
+        }
+        ++stats.files;
+        std::error_code ec;
+        const auto size = entry.file_size(ec);
+        if (!ec) {
+          stats.bytes += static_cast<uint64_t>(size);
+        }
+      }
+      return stats;
+    }
+
+    std::filesystem::path relative_progress_path(const std::filesystem::path& path,
+                                                 const std::filesystem::path& root) {
+      std::error_code ec;
+      auto relative = std::filesystem::relative(path, root, ec);
+      if (!ec && !relative.empty()) {
+        return relative;
+      }
+      return path.filename();
+    }
+
+    double percent_of(uint64_t processed, uint64_t total, double start, double span) {
+      if (total == 0) {
+        return start + span;
+      }
+      const double ratio = static_cast<double>(std::min(processed, total)) / static_cast<double>(total);
+      return start + (ratio * span);
+    }
+
+    void report_operation_progress(const OperationProgressCallback& progress,
+                                   std::string phase,
+                                   const std::filesystem::path& path,
+                                   double percent) {
+      if (!progress) {
+        return;
+      }
+      progress(OperationProgress{std::move(phase), path, std::max(0.0, std::min(100.0, percent))});
+    }
+
+    bool object_exists_for_scan(ObjectStore& store,
+                                const std::array<uint8_t, 32>& hash,
+                                const std::unordered_set<std::string>* remote_objects) {
+      if (remote_objects != nullptr) {
+        return remote_objects->find(to_hex(hash)) != remote_objects->end();
+      }
+      return store.object_exists(hash);
+    }
 }
 
 VaultEngine::VaultEngine(ObjectStore& s, std::string password) : store(s), pool(3), total_uploads(0), finished_uploads(0) {
@@ -90,12 +153,23 @@ std::array<uint8_t, 32> VaultEngine::init_vault() {
 }
 
 std::array<uint8_t, 32> VaultEngine::lock_vault(const std::filesystem::path& plain_dir) {
+  return lock_vault(plain_dir, nullptr);
+}
+
+std::array<uint8_t, 32> VaultEngine::lock_vault(const std::filesystem::path& plain_dir,
+                                                const OperationProgressCallback& progress) {
   if (!std::filesystem::exists(plain_dir) || !std::filesystem::is_directory(plain_dir)) {
     throw std::runtime_error("plain_dir must be a directory");
   }
 
-  std::array<uint8_t, 32> root_hash = store_tree(plain_dir);
+  const auto stats = count_plain_input(plain_dir);
+  auto uploaded_bytes = std::make_shared<std::atomic<uint64_t>>(0);
+  uint64_t encrypted_bytes = 0;
+  report_operation_progress(progress, "encrypt", "", 0.0);
+  std::array<uint8_t, 32> root_hash =
+      store_tree(plain_dir, progress, plain_dir, stats.bytes, encrypted_bytes, uploaded_bytes);
   wait_for_uploads();
+  report_operation_progress(progress, "metadata", "", 92.0);
   return store_commit(root_hash, unix_time_seconds());
 }
 
@@ -160,7 +234,15 @@ ScanStats VaultEngine::quick_scan(std::ostream& out,
   size_t total_items = 1;
   size_t processed_items = 0;
   report_scan_progress(progress, processed_items, total_items);
-  std::optional<Commit> commit = scan_commit(false, stats, out, issues);
+  std::optional<std::unordered_set<std::string>> remote_objects;
+  try {
+    remote_objects = store.remote_object_hashes();
+  } catch (const std::exception& ex) {
+    out << "[warning] failed to build remote object index; falling back to per-object checks: "
+        << ex.what() << "\n";
+  }
+  const auto* remote_index = remote_objects ? &(*remote_objects) : nullptr;
+  std::optional<Commit> commit = scan_commit(false, stats, out, issues, remote_index);
   processed_items = 1;
   if (!commit.has_value()) {
     report_scan_progress(progress, processed_items, total_items);
@@ -168,7 +250,7 @@ ScanStats VaultEngine::quick_scan(std::ostream& out,
   }
   total_items = std::max<size_t>(count_scan_items(commit->root_hash) + 1, 1);
   report_scan_progress(progress, processed_items, total_items);
-  scan_tree(commit->root_hash, "./", "", "", false, stats, out, issues, progress, total_items, processed_items);
+  scan_tree(commit->root_hash, "./", "", "", false, stats, out, issues, progress, total_items, processed_items, remote_index);
   report_scan_progress(progress, total_items, total_items);
   return stats;
 }
@@ -219,6 +301,12 @@ void VaultEngine::print_tree(const std::string& path, std::ostream& out) {
 }
 
 std::array<uint8_t, 32> VaultEngine::add(const std::filesystem::path& local_path, const std::string& cloud_path) {
+  return add(local_path, cloud_path, nullptr);
+}
+
+std::array<uint8_t, 32> VaultEngine::add(const std::filesystem::path& local_path,
+                                         const std::string& cloud_path,
+                                         const OperationProgressCallback& progress) {
   if (local_path.empty()) {
     throw std::runtime_error("local_path required");
   }
@@ -247,8 +335,13 @@ std::array<uint8_t, 32> VaultEngine::add(const std::filesystem::path& local_path
   }
 
   uint64_t now_sec = unix_time_seconds();
-  std::array<uint8_t, 32> uploaded_object_id = store_blob(local_path);
+  auto uploaded_bytes = std::make_shared<std::atomic<uint64_t>>(0);
+  uint64_t encrypted_bytes = 0;
+  report_operation_progress(progress, "encrypt", local_path.filename(), 0.0);
+  std::array<uint8_t, 32> uploaded_object_id =
+      store_blob(local_path, progress, local_path.parent_path(), file_size, encrypted_bytes, uploaded_bytes);
   wait_for_uploads();
+  report_operation_progress(progress, "metadata", "", 92.0);
 
   Entry file_entry;
   file_entry.type = 0;
@@ -528,6 +621,12 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
     ByteVec serialized = serialize_commit(commit);
     EncryptedObject obj = crypto->encrypt_object(keys.enc_key, serialized);
     store.write_object(obj.hash, obj.data);
+    try {
+      store.cache_tree_object(obj.hash, obj.data);
+    } catch (const std::exception& ex) {
+      std::cerr << "warning: failed to cache commit object " << to_hex(obj.hash)
+                << ": " << ex.what() << "\n";
+    }
     write_head(obj.hash);
     return obj.hash;
   }
@@ -544,6 +643,12 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
 
     // 싱글 스레드 업로드
     store.write_object(obj.hash, obj.data);
+    try {
+      store.cache_tree_object(obj.hash, obj.data);
+    } catch (const std::exception& ex) {
+      std::cerr << "warning: failed to cache tree object " << to_hex(obj.hash)
+                << ": " << ex.what() << "\n";
+    }
 
     return obj.hash;
   }
@@ -579,6 +684,17 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
   }
 
   std::array<uint8_t, 32> VaultEngine::store_blob(const std::filesystem::path& path) {
+    auto uploaded_bytes = std::make_shared<std::atomic<uint64_t>>(0);
+    uint64_t encrypted_bytes = 0;
+    return store_blob(path, nullptr, path.parent_path(), 0, encrypted_bytes, uploaded_bytes);
+  }
+
+  std::array<uint8_t, 32> VaultEngine::store_blob(const std::filesystem::path& path,
+                                                  const OperationProgressCallback& progress,
+                                                  const std::filesystem::path& progress_root,
+                                                  uint64_t total_bytes,
+                                                  uint64_t& encrypted_bytes,
+                                                  const std::shared_ptr<std::atomic<uint64_t>>& uploaded_bytes) {
     total_uploads.fetch_add(1, std::memory_order_relaxed);
 
     std::ifstream input(path, std::ios::binary);
@@ -622,9 +738,14 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
     ByteVec out_buf(kChunkSize);
     uint64_t processed = 0;
 
+    const auto display_path = relative_progress_path(path, progress_root);
     if (log_progress) {
       log_progress_line(path, 0, total_size, start_time);
     }
+    report_operation_progress(progress,
+                              "encrypt",
+                              display_path,
+                              percent_of(encrypted_bytes, total_bytes, 0.0, 45.0));
 
     while (input) {
       input.read(reinterpret_cast<char*>(in_buf.data()), static_cast<std::streamsize>(in_buf.size()));
@@ -641,6 +762,11 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
 
       hasher.update(out_buf.data(), static_cast<size_t>(read));
       processed += static_cast<uint64_t>(read);
+      encrypted_bytes += static_cast<uint64_t>(read);
+      report_operation_progress(progress,
+                                "encrypt",
+                                display_path,
+                                percent_of(encrypted_bytes, total_bytes, 0.0, 45.0));
 
       if (log_progress) {
         auto now = std::chrono::steady_clock::now();
@@ -671,8 +797,17 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
       std::lock_guard<std::mutex> lock(upload_mutex);
 
       pending_uploads.push_back(
-          pool.enqueue([this, hash, tmp_path]() {
+          pool.enqueue([this, hash, tmp_path, progress, display_path, total_size, total_bytes, uploaded_bytes]() {
+            report_operation_progress(progress,
+                                      "upload",
+                                      display_path,
+                                      percent_of(uploaded_bytes->load(std::memory_order_relaxed), total_bytes, 45.0, 45.0));
             store.write_object_from_file(hash, tmp_path);
+            const auto uploaded = uploaded_bytes->fetch_add(total_size, std::memory_order_relaxed) + total_size;
+            report_operation_progress(progress,
+                                      "upload",
+                                      display_path,
+                                      percent_of(uploaded, total_bytes, 45.0, 45.0));
 
             auto done = finished_uploads.fetch_add(1) + 1;
             auto total = total_uploads.load(std::memory_order_relaxed);
@@ -698,6 +833,17 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
   }
 
   std::array<uint8_t, 32> VaultEngine::store_tree(const std::filesystem::path& dir) {
+    auto uploaded_bytes = std::make_shared<std::atomic<uint64_t>>(0);
+    uint64_t encrypted_bytes = 0;
+    return store_tree(dir, nullptr, dir, 0, encrypted_bytes, uploaded_bytes);
+  }
+
+  std::array<uint8_t, 32> VaultEngine::store_tree(const std::filesystem::path& dir,
+                                                  const OperationProgressCallback& progress,
+                                                  const std::filesystem::path& progress_root,
+                                                  uint64_t total_bytes,
+                                                  uint64_t& encrypted_bytes,
+                                                  const std::shared_ptr<std::atomic<uint64_t>>& uploaded_bytes) {
     Tree tree;
     std::vector<Entry> entries;
 
@@ -715,7 +861,7 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
         out.type = 1;
         out.flags = 0x02;
         out.mtime = file_mtime_seconds(path);
-        out.hash = store_tree(path);
+        out.hash = store_tree(path, progress, progress_root, total_bytes, encrypted_bytes, uploaded_bytes);
         entries.push_back(out);
         continue;
       }
@@ -728,7 +874,7 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
       out.flags = 0x03;
       out.size = static_cast<uint64_t>(entry.file_size());
       out.mtime = file_mtime_seconds(path);
-      out.hash = store_blob(path);
+      out.hash = store_blob(path, progress, progress_root, total_bytes, encrypted_bytes, uploaded_bytes);
       entries.push_back(out);
     }
 
@@ -785,7 +931,8 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
   std::optional<Commit> VaultEngine::scan_commit(bool deep,
                                                  ScanStats& stats,
                                                  std::ostream& out,
-                                                 std::vector<ScanIssue>* issues) {
+                                                 std::vector<ScanIssue>* issues,
+                                                 const std::unordered_set<std::string>* remote_objects) {
     const std::string line = "HEAD commit";
     print_scan_pending(out, line);
 
@@ -811,7 +958,7 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
     stats.commits_checked++;
     bool missing = false;
     try {
-      if (!store.object_exists(commit_hash)) {
+      if (!object_exists_for_scan(store, commit_hash, remote_objects)) {
         stats.commits_missing++;
         missing = true;
         warn("[missing]");
@@ -874,7 +1021,8 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
                               std::vector<ScanIssue>* issues,
                               const ScanProgressCallback& progress,
                               size_t total_items,
-                              size_t& processed_items) {
+                              size_t& processed_items,
+                              const std::unordered_set<std::string>* remote_objects) {
     auto advance_progress = [&]() {
       ++processed_items;
       report_scan_progress(progress, processed_items, total_items);
@@ -893,7 +1041,7 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
     stats.trees_checked++;
     bool missing = false;
     try {
-      if (!store.object_exists(tree_hash)) {
+      if (!object_exists_for_scan(store, tree_hash, remote_objects)) {
         stats.trees_missing++;
         missing = true;
         warn("[missing]");
@@ -961,7 +1109,7 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
       if (entry.type == 1) {
         std::string next_prefix = child_prefix + (last ? "    " : "|   ");
         scan_tree(entry.hash, entry_line, next_prefix, entry_path, deep, stats, out, issues,
-                  progress, total_items, processed_items);
+                  progress, total_items, processed_items, remote_objects);
         continue;
       }
 
@@ -970,7 +1118,7 @@ Config VaultEngine::ensure_store_config(ObjectStore& store) {
       bool warning_printed = false;
       try {
         stats.blobs_checked++;
-        if (!store.object_exists(entry.hash)) {
+        if (!object_exists_for_scan(store, entry.hash, remote_objects)) {
           stats.blobs_missing++;
           print_scan_result(out, entry_line, kScanWarningIcon, "[missing]");
           add_scan_issue(issues,

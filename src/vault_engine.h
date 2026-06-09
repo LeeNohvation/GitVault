@@ -8,9 +8,11 @@
 #include <atomic>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ostream>
+#include <unordered_set>
 
 struct ScanStats {
   size_t commits_checked = 0;
@@ -32,6 +34,14 @@ struct ScanIssue {
 };
 
 using ScanProgressCallback = std::function<void(size_t processed, size_t total)>;
+
+struct OperationProgress {
+  std::string phase;
+  std::filesystem::path path;
+  double percent = 0.0;
+};
+
+using OperationProgressCallback = std::function<void(const OperationProgress& progress)>;
 
 struct PathResult {
   bool is_directory = false;
@@ -59,7 +69,12 @@ public:
     void sync();
     std::array<uint8_t, 32> init_vault();
     std::array<uint8_t, 32> lock_vault(const std::filesystem::path& plain_dir);
+    std::array<uint8_t, 32> lock_vault(const std::filesystem::path& plain_dir,
+                                       const OperationProgressCallback& progress);
     std::array<uint8_t, 32> add(const std::filesystem::path& local_path, const std::string& cloud_path);
+    std::array<uint8_t, 32> add(const std::filesystem::path& local_path,
+                                const std::string& cloud_path,
+                                const OperationProgressCallback& progress);
     std::array<uint8_t, 32> mkdir(const std::string& cloud_dir_path);
     std::array<uint8_t, 32> remove(const std::string& cloud_path);
     std::array<uint8_t, 32> rmdir(const std::string& cloud_dir_path, bool recursive);
@@ -103,12 +118,25 @@ private:
     Commit load_commit_checked(const std::array<uint8_t, 32>& commit_hash);
     Tree load_tree_checked(const std::array<uint8_t, 32>& tree_hash);
     std::array<uint8_t, 32> store_blob(const std::filesystem::path& path);
+    std::array<uint8_t, 32> store_blob(const std::filesystem::path& path,
+                                       const OperationProgressCallback& progress,
+                                       const std::filesystem::path& progress_root,
+                                       uint64_t total_bytes,
+                                       uint64_t& encrypted_bytes,
+                                       const std::shared_ptr<std::atomic<uint64_t>>& uploaded_bytes);
     std::array<uint8_t, 32> store_tree(const std::filesystem::path& dir);
+    std::array<uint8_t, 32> store_tree(const std::filesystem::path& dir,
+                                       const OperationProgressCallback& progress,
+                                       const std::filesystem::path& progress_root,
+                                       uint64_t total_bytes,
+                                       uint64_t& encrypted_bytes,
+                                       const std::shared_ptr<std::atomic<uint64_t>>& uploaded_bytes);
     PathResult resolve_path(const std::string& path);
     std::optional<Commit> scan_commit(bool deep,
                                       ScanStats& stats,
                                       std::ostream& out,
-                                      std::vector<ScanIssue>* issues);
+                                      std::vector<ScanIssue>* issues,
+                                      const std::unordered_set<std::string>* remote_objects = nullptr);
     void scan_tree(const std::array<uint8_t, 32>& tree_hash,
                    const std::string& line,
                    const std::string& child_prefix,
@@ -119,7 +147,8 @@ private:
                    std::vector<ScanIssue>* issues,
                    const ScanProgressCallback& progress,
                    size_t total_items,
-                   size_t& processed_items);
+                   size_t& processed_items,
+                   const std::unordered_set<std::string>* remote_objects = nullptr);
     size_t count_scan_items(const std::array<uint8_t, 32>& tree_hash);
     void collect_subtree_hashes(const std::array<uint8_t, 32>& tree_hash,
                                 std::vector<std::array<uint8_t, 32>>& tree_hashes,
